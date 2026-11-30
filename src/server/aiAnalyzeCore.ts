@@ -55,6 +55,9 @@ export interface AiAnalyzeRequestBody {
     r1?: number | null;
     s1?: number | null;
     ictNote?: string;
+    strategy?: string;
+    exhaustion?: string;
+    confidence?: number;
   }>;
   ictContext?: {
     fvg?: string;
@@ -62,6 +65,8 @@ export interface AiAnalyzeRequestBody {
     breaker?: string;
     htfSummary?: string;
     sidewayBlocked?: boolean;
+    exhaustionAlert?: string | null;
+    topStrategy?: string;
   };
   candleTime?: number;
 }
@@ -293,13 +298,18 @@ export function enforceAiChartConsistency(
         .join(' · ')
     : '';
 
-  // Enforce WAIT during hard sideways chop when signal engine flagged sidewayBlocked and no clear HTF breakout
+  // Enforce WAIT during hard sideways chop OR overextended top/bottom exhaustion when signal is not READY
   let bias = payload.bias;
+  const exAlert = String(body.ictContext?.exhaustionAlert || '').trim();
   if (body.ictContext?.sidewayBlocked && sig?.state === 'WAIT' && bias !== 'WAIT') {
     bias = 'WAIT';
   }
+  if (exAlert && sig?.state !== 'READY') {
+    if (/overextended\s+rally/i.test(exAlert) && bias === 'BUY') bias = 'WAIT';
+    if (/overextended\s+drop/i.test(exAlert) && bias === 'SELL') bias = 'WAIT';
+  }
 
-  // Extract SL/TP numbers mentioned by AI in entryPlan to verify direction geometry
+  // Extract SL/TP numbers mentioned by AI in entryPlan to verify direction geometry & chart alignment
   const aiSl = parseLabeledNum(payload.entryPlan, /\bSL[:\s]*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)/i);
   const aiTp1 = parseLabeledNum(payload.entryPlan, /\bTP1?[:\s]*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)/i);
   const refEntry =
@@ -330,10 +340,15 @@ export function enforceAiChartConsistency(
     sig.sl !== null &&
     sig.tp1 !== null
   ) {
-    if (bias === sig.type && (entryPlanMatchesOppositeWord || buyGeometryBroken || sellGeometryBroken)) {
-      entryPlan = `${sig.type} ${fmtLvl(sig.entry, digits)}, SL ${fmtLvl(sig.sl, digits)}, TP1 ${fmtLvl(sig.tp1, digits)}, TP2 ${fmtLvl(sig.tp2, digits)}`;
-    } else if (bias !== sig.type && (buyGeometryBroken || sellGeometryBroken || entryPlanMatchesOppositeWord)) {
-      // LLM took opposite bias word while copying quantSignal's opposite SL/TP numbers -> safely move to WAIT conditional plan
+    if (bias === sig.type) {
+      // Snap to chart's exact verified Entry / SL / TP1 / TP2 whenever AI omits or drifts from chart levels
+      const tol = Math.max(Math.abs(sig.entry - sig.sl) * 0.35, sig.entry * 0.0005);
+      const slDrifted = aiSl === null || Math.abs(aiSl - sig.sl) > tol;
+      const tp1Drifted = aiTp1 === null || Math.abs(aiTp1 - sig.tp1) > tol;
+      if (entryPlanMatchesOppositeWord || buyGeometryBroken || sellGeometryBroken || slDrifted || tp1Drifted) {
+        entryPlan = `${sig.type} ${fmtLvl(sig.entry, digits)}, SL ${fmtLvl(sig.sl, digits)}, TP1 ${fmtLvl(sig.tp1, digits)}, TP2 ${fmtLvl(sig.tp2, digits)}`;
+      }
+    } else if (buyGeometryBroken || sellGeometryBroken || entryPlanMatchesOppositeWord) {
       bias = 'WAIT';
     }
   } else if (buyGeometryBroken || sellGeometryBroken || entryPlanMatchesOppositeWord) {
@@ -348,6 +363,20 @@ export function enforceAiChartConsistency(
         lang === 'kh'
           ? `រង់ចាំបំបែក > R1 (${r1Str}) ទើប BUY ឬធ្លាក់ < S1 (${s1Str}) ទើប SELL`
           : `Wait break > R1 (${r1Str}) for BUY or < S1 (${s1Str}) for SELL`;
+    }
+  }
+
+  // Ensure reversalAlert surfaces post-rally exhaustion or active S/R reversal warning
+  let reversalAlert = payload.reversalAlert;
+  const noRevDeclared = ['none', 'គ្មាន', 'n/a', 'no', '—', ''].includes(reversalAlert.trim().toLowerCase());
+  if (noRevDeclared) {
+    if (sig?.reversalWarning && sig.reversalReason) {
+      reversalAlert = sig.reversalReason;
+    } else if (exAlert) {
+      reversalAlert =
+        lang === 'kh'
+          ? `ប្រយ័ត្នការត្រឡប់ខ្លួន: ${exAlert}`
+          : `Reversal Risk: ${exAlert}`;
     }
   }
 
@@ -367,6 +396,7 @@ export function enforceAiChartConsistency(
     ...payload,
     bias,
     srVerdict,
+    reversalAlert,
     entryPlan,
   };
 }
@@ -459,11 +489,11 @@ export async function analyzeMarketWithGemini(
       : 'Write srVerdict, reversalAlert, entryPlan, riskNote, summary in crisp English under 20 words each using ONLY exact numbers from Snapshot.';
 
   const coreAnalystRules =
-    `Institutional Forex/Gold/Crypto Top-Down Multi-Timeframe (MTF) + S/R + ICT analyst. ` +
-    `1) Use mtfContext FIRST (for M1 check M5/M15; for M5 check M15/H1; for M15 check H1/H4/D1/W1) to judge macro trend & future price path. ` +
-    `2) Check ictContext (FVG/OB/Breaker/Sweep) & ohlc14 vs EXACT lvl (R1/R2/S1/S2/PDH/PDL) — NEVER mistake q.mid for R1 or S1. ` +
-    `3) If market is Sideways/Chop (sidewayBlocked=true or sig.state="WAIT"), prefer bias="WAIT" and give conditional break > R1 / bounce S1 plan. ` +
-    `4) STRICT GEOMETRY: If bias="BUY", SL MUST be < Entry and TP1/TP2 > Entry. If bias="SELL", SL MUST be > Entry and TP1/TP2 < Entry. Never mix BUY with SELL numbers. ${langInstruction}`;
+    `Institutional Forex/Gold/Crypto Top-Down Multi-Timeframe (MTF) Strategy + S/R + ICT analyst. ` +
+    `1) Lead with the STRONGEST strategy across mtfContext (check mtf[*].strategy, mtf[*].exhaustion, mtf[*].confidence: M1->M5/M15, M5->M15/H1, M15->H1/H4/D1/W1) + ictContext.topStrategy + FVG/OB/Sweep. ` +
+    `2) PREDICT FUTURE REVERSAL: Check rsi14, ema21 stretch, upper/lower rejection wicks in ohlc14 vs EXACT lvl (R1/R2/S1/S2/PDH/PDL), and ictContext.exhaustionAlert. If BUY already rallied high into R1/R2 or RSI>=68 (overbought), warn in reversalAlert & summary that a reversal pullback is likely — NEVER chase BUY at the top. Never mistake q.mid for R1 or S1. ` +
+    `3) SYNC WITH LIVE CHART: When sig.state="READY", align bias & entryPlan with sig.type, sig.entry, sig.sl, sig.tp1, sig.tp2 unless reversal risk is imminent. When sidewayBlocked=true or sig.state="WAIT", use bias="WAIT" with conditional > R1 / < S1 triggers. ` +
+    `4) STRICT GEOMETRY: BUY must have SL < Entry < TP1/TP2; SELL must have SL > Entry > TP1/TP2. ${langInstruction}`;
 
   const promptPayload = {
     s: symbol,
@@ -631,74 +661,92 @@ export async function analyzeMarketWithGemini(
     modelCooldownUntil.set('openrouter', Date.now() + 60000);
   }
 
-  // Fallback 3: Free keyless OVHcloud AI Endpoint (Meta-Llama-3.3-70B-Instruct)
-  if ((modelCooldownUntil.get('ovh-llama') || 0) <= Date.now() && Date.now() - startedAt < 21000) {
+  // Fallback 3 & 4: Parallel race between free keyless OVHcloud & Pollinations so fastest free AI responds in ~1-4s
+  const keylessRacers: Array<Promise<{ ok: true; data: AiAnalyzeResponsePayload }>> = [];
+  const ovhAllowed = (modelCooldownUntil.get('ovh-llama') || 0) <= Date.now();
+  const pollAllowed = (modelCooldownUntil.get('pollinations') || 0) <= Date.now();
+
+  if (ovhAllowed && Date.now() - startedAt < 22000) {
     const t0 = Date.now();
-    const ovhRes = await analyzeWithOpenAiCompatibleEndpoint({
-      url: 'https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions',
-      timeoutMs: 6500,
-      symbol,
-      tf,
-      modelLabel: 'ovh:Llama-3.3-70B',
-      body: {
-        model: 'Meta-Llama-3_3-70B-Instruct',
-        temperature: 0.2,
-        max_tokens: 480,
-        messages: [
-          {
-            role: 'system',
-            content:
-              `${coreAnalystRules} ` +
-              `Return ONLY a valid JSON object with keys: bias ("BUY"|"SELL"|"WAIT"), confidence (integer 0..100), setupType, srVerdict, reversalAlert, entryPlan, riskNote, summary.`,
-          },
-          { role: 'user', content: snapshotMessage },
-        ],
-      },
-    });
-    if (ovhRes.ok) {
-      const cleanData = enforceAiChartConsistency(ovhRes.data, body);
-      serverAiCache.set(cacheKey, { payload: cleanData, expiresAt: Date.now() + 120000 });
-      return { ok: true, status: 200, data: cleanData };
-    }
-    const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
-    attemptNotes.push(`ovh:${ovhRes.status}(${elapsed}s)`);
-    modelCooldownUntil.set('ovh-llama', Date.now() + (ovhRes.status === 429 ? 65000 : 45000));
+    keylessRacers.push(
+      analyzeWithOpenAiCompatibleEndpoint({
+        url: 'https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions',
+        timeoutMs: 6500,
+        symbol,
+        tf,
+        modelLabel: 'ovh:Llama-3.3-70B',
+        body: {
+          model: 'Meta-Llama-3_3-70B-Instruct',
+          temperature: 0.2,
+          max_tokens: 480,
+          messages: [
+            {
+              role: 'system',
+              content:
+                `${coreAnalystRules} ` +
+                `Return ONLY a valid JSON object with keys: bias ("BUY"|"SELL"|"WAIT"), confidence (integer 0..100), setupType, srVerdict, reversalAlert, entryPlan, riskNote, summary.`,
+            },
+            { role: 'user', content: snapshotMessage },
+          ],
+        },
+      }).then((res) => {
+        if (!res.ok) {
+          const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
+          attemptNotes.push(`ovh:${res.status}(${elapsed}s)`);
+          modelCooldownUntil.set('ovh-llama', Date.now() + (res.status === 429 ? 65000 : 45000));
+          throw new Error(`ovh:${res.status}`);
+        }
+        return res;
+      })
+    );
   }
 
-  // Fallback 4: Free keyless Pollinations AI (gpt-oss-20b; crisp English exact-number mode so no mangled numbers)
-  if ((modelCooldownUntil.get('pollinations') || 0) <= Date.now() && Date.now() - startedAt < 23000) {
+  if (pollAllowed && Date.now() - startedAt < 22000) {
     const t0 = Date.now();
-    const pollRes = await analyzeWithOpenAiCompatibleEndpoint({
-      url: 'https://text.pollinations.ai/openai',
-      timeoutMs: 12000,
-      symbol,
-      tf,
-      modelLabel: 'pollinations:gpt-oss-20b',
-      body: {
-        model: 'openai',
-        jsonMode: true,
-        private: true,
-        messages: [
-          {
-            role: 'system',
-            content:
-              `Institutional Top-Down Multi-Timeframe (MTF) + S/R + ICT analyst. Use mtfContext & ictContext & exact lvl (R1/R2/S1/S2/PDH/PDL). ` +
-              `Never confuse q.mid for R1/S1. If sidewayBlocked=true or sig.state="WAIT", prefer bias="WAIT". ` +
-              `STRICT GEOMETRY: BUY must have SL < Entry < TP1; SELL must have SL > Entry > TP1. ` +
-              `Return ONLY a valid JSON object with keys: bias ("BUY"|"SELL"|"WAIT"), confidence (integer 0..100), setupType, srVerdict, reversalAlert, entryPlan, riskNote, summary. Write crisp English under 18 words per field.`,
-          },
-          { role: 'user', content: snapshotMessage },
-        ],
-      },
-    });
-    if (pollRes.ok) {
-      const cleanData = enforceAiChartConsistency(pollRes.data, body);
+    keylessRacers.push(
+      analyzeWithOpenAiCompatibleEndpoint({
+        url: 'https://text.pollinations.ai/openai',
+        timeoutMs: 9500,
+        symbol,
+        tf,
+        modelLabel: 'pollinations:gpt-oss-20b',
+        body: {
+          model: 'openai',
+          jsonMode: true,
+          private: true,
+          messages: [
+            {
+              role: 'system',
+              content:
+                `Institutional Top-Down MTF Strategy + S/R + ICT analyst. Use mtfContext[*].strategy/exhaustion, ictContext.topStrategy/exhaustionAlert & exact lvl (R1/R2/S1/S2). ` +
+                `Never confuse q.mid for R1/S1. Warn in reversalAlert if BUY rallied high into R1/RSI>=68. If sidewayBlocked=true or sig.state="WAIT", use bias="WAIT". ` +
+                `STRICT GEOMETRY: BUY must have SL < Entry < TP1; SELL must have SL > Entry > TP1. ` +
+                `Return ONLY a valid JSON object with keys: bias ("BUY"|"SELL"|"WAIT"), confidence (integer 0..100), setupType, srVerdict, reversalAlert, entryPlan, riskNote, summary. Crisp English under 18 words per field.`,
+            },
+            { role: 'user', content: snapshotMessage },
+          ],
+        },
+      }).then((res) => {
+        if (!res.ok) {
+          const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
+          attemptNotes.push(`pollinations:${res.status}(${elapsed}s)`);
+          modelCooldownUntil.set('pollinations', Date.now() + 25000);
+          throw new Error(`pollinations:${res.status}`);
+        }
+        return res;
+      })
+    );
+  }
+
+  if (keylessRacers.length > 0) {
+    try {
+      const winner = await Promise.any(keylessRacers);
+      const cleanData = enforceAiChartConsistency(winner.data, body);
       serverAiCache.set(cacheKey, { payload: cleanData, expiresAt: Date.now() + 120000 });
       return { ok: true, status: 200, data: cleanData };
+    } catch {
+      // Both failed; fall through to final error return
     }
-    const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
-    attemptNotes.push(`pollinations:${pollRes.status}(${elapsed}s)`);
-    modelCooldownUntil.set('pollinations', Date.now() + 25000);
   }
 
   return {

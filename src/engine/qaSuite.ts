@@ -50,7 +50,7 @@ export async function executeFullQaSuite(
   signalRState: string,
   onLog: (entry: QaLogEntry) => void
 ): Promise<void> {
-  onLog({ text: `Running ${APP_VERSION} 24-Test QA Suite…`, status: 'info' });
+  onLog({ text: `Running ${APP_VERSION} 25-Test QA Suite…`, status: 'info' });
 
   const mockQuotes: QuotesByProvider = { BIQUOTE: {}, EXNESS: {} };
   const defaultRisk: RiskConfig = { balance: 80, riskPercent: 0.5, dailyCap: 1.0, contractMode: 'STANDARD', commission: 0 };
@@ -413,6 +413,40 @@ export async function executeFullQaSuite(
         });
         assert(r.state !== 'READY' || r.type !== 'BUY', `Should block BUY directly into R1 ceiling, got ${r.state} ${r.type} (${r.reason})`);
         return `R1 guard -> ${r.state} (${r.reason})`;
+      },
+    ],
+    [
+      '25. Strategy-based MTF & Post-Rally Overextension Reversal Guard',
+      () => {
+        // 30 steady bars then 12 straight rising bars ending with an upper-wick rejection candle
+        const rallySeq = [
+          ...Array.from({ length: 24 }, (_, i) => 3560 + (i % 3) * 0.4),
+          ...Array.from({ length: 14 }, (_, i) => 3562 + i * 2.1),
+        ];
+        const b = makeSynBars(rallySeq, 1.0);
+        const last = b[b.length - 1];
+        b[b.length - 1] = {
+          ...last,
+          open: last.close - 0.2,
+          high: last.close + 3.2,
+          low: last.close - 0.6,
+          close: last.close - 0.1,
+        };
+        const r = evaluateSetup('XAUUSD', 'M15', b, null, b, b, b, {
+          provider: 'BIQUOTE',
+          riskConfig: defaultRisk,
+          brokerSpecsOverride: {},
+          liveQuote: null,
+          freshness: { available: true, fresh: true, status: 'LIVE', label: 'HISTORICAL' },
+          historicalMode: true,
+          simQuote: { bid: last.close - 0.1, ask: last.close + 0.1, mid: last.close, spread: 0.2 },
+          mtfBars: { H1: b, H4: b, D1: b, W1: b },
+        });
+        const htfStrat = r.mtfBreakdown?.[0]?.strategy || '';
+        assert(htfStrat.length > 0, 'MTF snapshot must include evaluated strategy');
+        assert(r.state !== 'READY' || r.type !== 'BUY', `Should guard late BUY after prolonged rally, got ${r.state} ${r.type}`);
+        assert(Boolean(r.exhaustionAlert) || r.watchNote?.includes('Overextended') || r.reversalWarning, 'Expected post-rally reversal warning');
+        return `MTF=${htfStrat}, Guard=${r.state} (${r.exhaustionAlert || r.reason})`;
       },
     ],
   ];

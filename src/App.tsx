@@ -57,6 +57,7 @@ import type {
   ChartLayers,
   ContractMode,
   HistoryEntry,
+  HistoryOutcome,
   LangCode,
   MarketDesk,
   ProviderType,
@@ -249,7 +250,7 @@ export default function App() {
   const aiAutoRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const aiDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastAiDispatchRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
-  const lastAutoAiGlobalAtRef = useRef<number>(0);
+  const lastAutoAiByPairRef = useRef<Record<string, number>>({});
   const aiCacheRef = useRef<Record<string, { result: AiAnalysisResult; sigSignature: string; candleTime: number; fetchedAt: number }>>({});
 
   const signalRConnRef = useRef<signalR.HubConnection | null>(null);
@@ -316,13 +317,77 @@ export default function App() {
     []
   );
 
+  const updateHistoryOutcome = useCallback(
+    (
+      lockId: string | undefined,
+      asset: string,
+      type: 'BUY' | 'SELL',
+      outcome: HistoryOutcome,
+      outcomeText: string,
+      exitPrice?: number
+    ) => {
+      const formattedExit = Number.isFinite(exitPrice) ? fmtPrice(exitPrice!, asset) : undefined;
+      setSignalHistoryLog((prev) => {
+        let idx = lockId ? prev.findIndex((it) => it.id === lockId) : -1;
+        if (idx < 0) {
+          idx = prev.findIndex(
+            (it) =>
+              it.asset === asset &&
+              it.type === type &&
+              (!it.outcome || it.outcome === 'OPEN' || it.outcome === 'TP1' || it.outcome === 'TP2')
+          );
+        }
+        if (idx < 0) return prev;
+        const next = prev.map((it, i) =>
+          i === idx
+            ? {
+                ...it,
+                outcome,
+                outcomeText,
+                exitPrice: formattedExit ?? it.exitPrice,
+                status: outcomeText,
+              }
+            : it
+        );
+        try {
+          localStorage.setItem(STORAGE_KEYS.history, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+    },
+    []
+  );
+
   const closeActiveLock = useCallback(
-    (key: string, reason: string, isLoss: boolean) => {
+    (key: string, reason: string, isLoss: boolean, exitPrice?: number) => {
       const lk = activeLocksRef.current[key];
       if (!lk) return;
       dismissedBarRef.current[key] = lk.candleTime;
       delete activeLocksRef.current[key];
       saveLocks();
+
+      let outcome: HistoryOutcome = 'CLOSED';
+      let outcomeText = `${lk.type} DROPPED (${reason})`;
+      if (reason === 'SL HIT') {
+        outcome = 'SL';
+        outcomeText = `${lk.type} HIT SL`;
+      } else if (reason === 'TP3 COMPLETED') {
+        outcome = 'TP3';
+        outcomeText = `${lk.type} HIT TP3`;
+      } else if (reason === 'BREAKEVEN CLOSED') {
+        outcome = 'BE';
+        outcomeText = `${lk.type} HIT TP1 · BE`;
+      } else if (lk.tp2Hit) {
+        outcome = 'TP2';
+        outcomeText = `${lk.type} HIT TP2 · CLOSED`;
+      } else if (lk.tp1Hit) {
+        outcome = 'TP1';
+        outcomeText = `${lk.type} HIT TP1 · CLOSED`;
+      }
+      updateHistoryOutcome(lk.id, lk.asset, lk.type, outcome, outcomeText, exitPrice);
+
       if (isLoss && stateRef.current.riskLedger.openPositions > 0) {
         const rp = Math.max(0.1, Number(stateRef.current.riskConfig.riskPercent || 0.5));
         const cur = stateRef.current.riskLedger;
@@ -334,9 +399,9 @@ export default function App() {
           pausedForReview: nextLosses >= 2 ? true : cur.pausedForReview,
         });
       }
-      showToast(`${lk.asset} ${lk.type} closed: ${reason}`);
+      showToast(`${lk.asset} ${outcomeText}`);
     },
-    [saveLocks, saveRiskLedger, showToast]
+    [saveLocks, saveRiskLedger, showToast, updateHistoryOutcome]
   );
 
   const evaluateActiveLockOnTick = useCallback(
@@ -346,38 +411,42 @@ export default function App() {
       if (!lk || !quote) return;
       const px = lk.type === 'BUY' ? quote.bid : quote.ask;
       if (lk.type === 'BUY') {
-        if (!lk.tp1Hit && px <= lk.sl) { closeActiveLock(key, 'SL HIT', true); return; }
+        if (!lk.tp1Hit && px <= lk.sl) { closeActiveLock(key, 'SL HIT', true, px); return; }
         if (!lk.tp1Hit && px >= lk.tp1) {
           lk.tp1Hit = true;
           lk.sl = lk.entry;
           saveLocks();
-          showToast(`${lk.asset} TP1 HIT — Move SL to BE`);
+          updateHistoryOutcome(lk.id, lk.asset, lk.type, 'TP1', `${lk.type} HIT TP1`, px);
+          showToast(`${lk.asset} ${lk.type} HIT TP1 — SL at BE`);
         }
         if (lk.tp1Hit && !lk.tp2Hit && px >= lk.tp2) {
           lk.tp2Hit = true;
           saveLocks();
-          showToast(`${lk.asset} TP2 HIT!`);
+          updateHistoryOutcome(lk.id, lk.asset, lk.type, 'TP2', `${lk.type} HIT TP2`, px);
+          showToast(`${lk.asset} ${lk.type} HIT TP2!`);
         }
-        if (lk.tp1Hit && px <= lk.sl) { closeActiveLock(key, 'BREAKEVEN CLOSED', false); return; }
-        if (px >= lk.tp3) { closeActiveLock(key, 'TP3 COMPLETED', false); }
+        if (lk.tp1Hit && px <= lk.sl) { closeActiveLock(key, 'BREAKEVEN CLOSED', false, px); return; }
+        if (px >= lk.tp3) { closeActiveLock(key, 'TP3 COMPLETED', false, px); }
       } else {
-        if (!lk.tp1Hit && px >= lk.sl) { closeActiveLock(key, 'SL HIT', true); return; }
+        if (!lk.tp1Hit && px >= lk.sl) { closeActiveLock(key, 'SL HIT', true, px); return; }
         if (!lk.tp1Hit && px <= lk.tp1) {
           lk.tp1Hit = true;
           lk.sl = lk.entry;
           saveLocks();
-          showToast(`${lk.asset} TP1 HIT — Move SL to BE`);
+          updateHistoryOutcome(lk.id, lk.asset, lk.type, 'TP1', `${lk.type} HIT TP1`, px);
+          showToast(`${lk.asset} ${lk.type} HIT TP1 — SL at BE`);
         }
         if (lk.tp1Hit && !lk.tp2Hit && px <= lk.tp2) {
           lk.tp2Hit = true;
           saveLocks();
-          showToast(`${lk.asset} TP2 HIT!`);
+          updateHistoryOutcome(lk.id, lk.asset, lk.type, 'TP2', `${lk.type} HIT TP2`, px);
+          showToast(`${lk.asset} ${lk.type} HIT TP2!`);
         }
-        if (lk.tp1Hit && px >= lk.sl) { closeActiveLock(key, 'BREAKEVEN CLOSED', false); return; }
-        if (px <= lk.tp3) { closeActiveLock(key, 'TP3 COMPLETED', false); }
+        if (lk.tp1Hit && px >= lk.sl) { closeActiveLock(key, 'BREAKEVEN CLOSED', false, px); return; }
+        if (px <= lk.tp3) { closeActiveLock(key, 'TP3 COMPLETED', false, px); }
       }
     },
-    [closeActiveLock, getLockKey, saveLocks, showToast]
+    [closeActiveLock, getLockKey, saveLocks, showToast, updateHistoryOutcome]
   );
 
   const applyEvaluationToUI = useCallback(
@@ -411,6 +480,68 @@ export default function App() {
       const lockKey = `${prov}:${sym}:${tf}`;
       let activeLock: ActiveLock | undefined = activeLocksRef.current[lockKey];
 
+      // Replay closed bars since lock entry so missed TP/SL hits while offline/switched still record accurately
+      if (activeLock && ltf.closedBars.length > 0) {
+        for (const bar of ltf.closedBars) {
+          if (!activeLock || bar.timeMs <= activeLock.candleTime) continue;
+          if (activeLock.type === 'BUY') {
+            if (!activeLock.tp1Hit && bar.low <= activeLock.sl) {
+              closeActiveLock(lockKey, 'SL HIT', true, activeLock.sl);
+              activeLock = undefined;
+              break;
+            }
+            if (!activeLock.tp1Hit && bar.high >= activeLock.tp1) {
+              activeLock.tp1Hit = true;
+              activeLock.sl = activeLock.entry;
+              saveLocks();
+              updateHistoryOutcome(activeLock.id, activeLock.asset, activeLock.type, 'TP1', `${activeLock.type} HIT TP1`, activeLock.tp1);
+            }
+            if (activeLock.tp1Hit && !activeLock.tp2Hit && bar.high >= activeLock.tp2) {
+              activeLock.tp2Hit = true;
+              saveLocks();
+              updateHistoryOutcome(activeLock.id, activeLock.asset, activeLock.type, 'TP2', `${activeLock.type} HIT TP2`, activeLock.tp2);
+            }
+            if (activeLock.tp1Hit && bar.high >= activeLock.tp3) {
+              closeActiveLock(lockKey, 'TP3 COMPLETED', false, activeLock.tp3);
+              activeLock = undefined;
+              break;
+            }
+            if (activeLock.tp1Hit && bar.low <= activeLock.sl) {
+              closeActiveLock(lockKey, 'BREAKEVEN CLOSED', false, activeLock.sl);
+              activeLock = undefined;
+              break;
+            }
+          } else {
+            if (!activeLock.tp1Hit && bar.high >= activeLock.sl) {
+              closeActiveLock(lockKey, 'SL HIT', true, activeLock.sl);
+              activeLock = undefined;
+              break;
+            }
+            if (!activeLock.tp1Hit && bar.low <= activeLock.tp1) {
+              activeLock.tp1Hit = true;
+              activeLock.sl = activeLock.entry;
+              saveLocks();
+              updateHistoryOutcome(activeLock.id, activeLock.asset, activeLock.type, 'TP1', `${activeLock.type} HIT TP1`, activeLock.tp1);
+            }
+            if (activeLock.tp1Hit && !activeLock.tp2Hit && bar.low <= activeLock.tp2) {
+              activeLock.tp2Hit = true;
+              saveLocks();
+              updateHistoryOutcome(activeLock.id, activeLock.asset, activeLock.type, 'TP2', `${activeLock.type} HIT TP2`, activeLock.tp2);
+            }
+            if (activeLock.tp1Hit && bar.low <= activeLock.tp3) {
+              closeActiveLock(lockKey, 'TP3 COMPLETED', false, activeLock.tp3);
+              activeLock = undefined;
+              break;
+            }
+            if (activeLock.tp1Hit && bar.high >= activeLock.sl) {
+              closeActiveLock(lockKey, 'BREAKEVEN CLOSED', false, activeLock.sl);
+              activeLock = undefined;
+              break;
+            }
+          }
+        }
+      }
+
       if (activeLock && !activeLock.tp1Hit && fresh.candleTime > activeLock.candleTime) {
         const oppSignal =
           (fresh.state === 'READY' && fresh.type !== activeLock.type) ||
@@ -442,15 +573,20 @@ export default function App() {
         const expiredPreTp1 = barsElapsed >= 16;
 
         if (oppSignal && isBarCloseOrLoad) {
-          closeActiveLock(lockKey, 'OPPOSITE SIGNAL', false);
+          closeActiveLock(lockKey, 'OPPOSITE SIGNAL', false, liveQuote ? (activeLock.type === 'BUY' ? liveQuote.bid : liveQuote.ask) : undefined);
           activeLock = undefined;
           showToast(`${sym} ${prof.label}: Lock dropped (Opposite signal)`);
         } else if (structOpposite || momentumAndHtfFlipped) {
-          closeActiveLock(lockKey, 'STRUCTURE INVALIDATED', false);
+          closeActiveLock(lockKey, 'STRUCTURE INVALIDATED', false, liveQuote ? (activeLock.type === 'BUY' ? liveQuote.bid : liveQuote.ask) : undefined);
           activeLock = undefined;
           showToast(`${sym} ${prof.label}: Lock dropped (Structure flipped)`);
         } else if (chopStalled || expiredPreTp1) {
-          closeActiveLock(lockKey, chopStalled ? 'SIDEWAY CHOP DROP' : 'SETUP EXPIRED', false);
+          closeActiveLock(
+            lockKey,
+            chopStalled ? 'SIDEWAY CHOP DROP' : 'SETUP EXPIRED',
+            false,
+            liveQuote ? (activeLock.type === 'BUY' ? liveQuote.bid : liveQuote.ask) : undefined
+          );
           activeLock = undefined;
           showToast(`${sym} ${prof.label}: Lock cleared (${chopStalled ? 'Sideway chop' : 'Expired'})`);
         }
@@ -487,6 +623,7 @@ export default function App() {
         if (lastSignalBarKeyRef.current !== bk) {
           lastSignalBarKeyRef.current = bk;
           const entryRow: HistoryEntry = {
+            id: activeLock.id,
             time: fresh.time,
             date: new Date(fresh.candleTime).toLocaleDateString(),
             asset: sym,
@@ -498,6 +635,8 @@ export default function App() {
             tp1: fmtPrice(fresh.tp1, sym),
             sl: fmtPrice(fresh.sl, sym),
             status: `${fresh.entryMode} · ${fresh.setupScore}%`,
+            outcome: 'OPEN',
+            outcomeText: `${fresh.type} ACTIVE (TRACKING)`,
           };
           setSignalHistoryLog((prev) => {
             const next = [entryRow, ...prev].slice(0, 60);
@@ -601,9 +740,10 @@ export default function App() {
 
     if (!quote || !bundle || bundle.closedBars.length < 10) return;
 
-    const sigSig = `${sig.candleTime}:${sig.state}:${sig.type}:${fmtPrice(sig.entry, sym)}:${fmtPrice(sig.sl, sym)}`;
+    const sigSig = `${sig.candleTime}:${sig.state}:${sig.type}:${fmtPrice(sig.entry, sym)}:${fmtPrice(sig.sl, sym)}:${sig.exhaustionAlert ? 'EX' : 'OK'}`;
     const cacheKey = `${sym}:${tf}:${lng}`;
     const dispatchKey = `${cacheKey}:${sigSig}`;
+    const pairKey = `${sym}:${tf}`;
     const cached = aiCacheRef.current[cacheKey];
     const now = Date.now();
 
@@ -619,17 +759,18 @@ export default function App() {
       if (aiInFlightKeyRef.current === dispatchKey) {
         return;
       }
-      if (lastAiDispatchRef.current.key === dispatchKey && now - lastAiDispatchRef.current.at < 45000) {
+      if (lastAiDispatchRef.current.key === dispatchKey && now - lastAiDispatchRef.current.at < 30000) {
         return;
       }
-      if (now - lastAutoAiGlobalAtRef.current < 35000) {
+      const lastPairAt = lastAutoAiByPairRef.current[pairKey] || 0;
+      if (sig.state !== 'READY' && now - lastPairAt < 16000) {
         return;
       }
     }
 
     lastAiDispatchRef.current = { key: dispatchKey, at: now };
     if (!force) {
-      lastAutoAiGlobalAtRef.current = now;
+      lastAutoAiByPairRef.current[pairKey] = now;
     }
     if (aiAbortRef.current) {
       aiAbortRef.current.abort();
@@ -692,6 +833,8 @@ export default function App() {
         breaker: sig.breaker.label,
         htfSummary: sig.htfSummary,
         sidewayBlocked: Boolean(sig.sidewayBlocked),
+        exhaustionAlert: sig.exhaustionAlert ?? null,
+        topStrategy: sig.entryMode,
       },
       recentCandles: bundle.closedBars.slice(-14).map((b) => ({
         t: b.openTime || new Date(b.timeMs).toISOString(),
@@ -800,7 +943,7 @@ export default function App() {
       const sym = sig.asset || stateRef.current.activeSymbol;
       const tf = sig.tf || stateRef.current.currentTF;
       const lng = stateRef.current.lang;
-      const sigSig = `${sig.candleTime}:${sig.state}:${sig.type}:${fmtPrice(sig.entry, sym)}:${fmtPrice(sig.sl, sym)}`;
+      const sigSig = `${sig.candleTime}:${sig.state}:${sig.type}:${fmtPrice(sig.entry, sym)}:${fmtPrice(sig.sl, sym)}:${sig.exhaustionAlert ? 'EX' : 'OK'}`;
       const cacheKey = `${sym}:${tf}:${lng}`;
       const dispatchKey = `${cacheKey}:${sigSig}`;
       const cached = aiCacheRef.current[cacheKey];
@@ -813,7 +956,7 @@ export default function App() {
       if (aiDebounceTimerRef.current) clearTimeout(aiDebounceTimerRef.current);
       aiDebounceTimerRef.current = setTimeout(() => {
         runAiAnalysis(false, sig);
-      }, 650);
+      }, 250);
     },
     [runAiAnalysis]
   );
@@ -1641,9 +1784,9 @@ export default function App() {
     const key = getLockKey();
     const lk = activeLocksRef.current[key];
     if (lk) {
-      dismissedBarRef.current[key] = lk.candleTime;
-      delete activeLocksRef.current[key];
-      saveLocks();
+      const q = quotesRef.current[stateRef.current.provider]?.[lk.asset];
+      const px = q ? (lk.type === 'BUY' ? q.bid : q.ask) : undefined;
+      closeActiveLock(key, 'MANUAL UNLOCK', false, px);
     }
     setCurrentSignal((prev) => ({ ...prev, locked: false, reversalWarning: false }));
     showToast('Unlocked — refreshing live setup…');
@@ -2496,6 +2639,13 @@ export default function App() {
                 </div>
               )}
 
+              {currentSignal.exhaustionAlert && currentSignal.watchNote !== currentSignal.exhaustionAlert && (
+                <div className="mt-2.5 flex items-center justify-between gap-2 rounded-xl border border-amber-500/50 bg-amber-500/12 px-3 py-2 text-[11px] text-amber-200">
+                  <span className="font-mono">⚠ {currentSignal.exhaustionAlert}</span>
+                  <span className="font-mono text-[10px] font-bold text-amber-400">REVERSAL GUARD</span>
+                </div>
+              )}
+
               {currentSignal.reversalInfo?.active && !currentSignal.watchNote?.includes(currentSignal.reversalInfo.zoneName) && (
                 <div className="mt-2.5 flex items-center justify-between gap-2 rounded-xl border border-amber-500/45 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
                   <span className="font-mono">
@@ -2590,7 +2740,7 @@ export default function App() {
               {/* MTF Top-Down Hierarchy Strip */}
               {currentSignal.mtfBreakdown && currentSignal.mtfBreakdown.length > 0 && (
                 <div className="mt-2.5 flex flex-wrap items-center gap-1.5 rounded-xl border border-[#1e2535] bg-[#080a0f] px-3 py-2 font-mono text-[10px]">
-                  <span className="font-bold text-indigo-300">MTF BIAS:</span>
+                  <span className="font-bold text-indigo-300">MTF STRATEGY:</span>
                   {currentSignal.mtfBreakdown.map((m) => {
                     const cls =
                       m.bias === 'BULLISH'
@@ -2599,9 +2749,12 @@ export default function App() {
                         ? 'border-red-500/40 bg-red-500/10 text-red-300'
                         : 'border-[#1e2535] bg-[#121620] text-slate-400';
                     const dir = m.bias === 'BULLISH' ? 'BULL' : m.bias === 'BEARISH' ? 'BEAR' : 'FLAT';
+                    const strat = m.strategy || m.structure;
+                    const exh = m.exhaustion && m.exhaustion !== 'NONE' ? ` · ⚠ ${m.exhaustion}` : '';
                     return (
                       <span key={m.tf} className={`rounded-md border px-2 py-0.5 font-bold ${cls}`}>
-                        {m.tf}: {dir} · {m.structure}
+                        {m.tf}: {dir} · {strat}
+                        {exh}
                       </span>
                     );
                   })}
@@ -2740,97 +2893,143 @@ export default function App() {
           {/* Right 1 col */}
           <div className="flex flex-col gap-4">
             {/* Signal History */}
-            <section className="flex h-[480px] flex-col rounded-2xl border border-[#1e2535] bg-gradient-to-br from-[#161c28] to-[#0d111a] p-4 shadow-[0_12px_30px_rgba(0,0,0,0.22)]">
-              <div className="mb-2 flex items-center justify-between gap-2">
-                <strong className="inline-flex items-center gap-1.5 text-[13px] text-white">
-                  <ListChecks className="h-4 w-4 text-amber-400" />
-                  <span>{t.signalHistory}</span>
-                </strong>
-                <div className="flex items-center gap-1.5">
-                  <select
-                    value={historyFilter}
-                    onChange={(e) => setHistoryFilter(e.target.value as 'ALL' | 'FOREX' | 'CRYPTO')}
-                    className="rounded-lg border border-[#1e2535] bg-[#080a0f] px-2 py-1 font-mono text-[10px] font-bold text-slate-200 outline-none"
-                  >
-                    <option value="ALL">All</option>
-                    <option value="FOREX">Forex/Gold</option>
-                    <option value="CRYPTO">Crypto</option>
-                  </select>
-                  {confirmClearHistory ? (
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSignalHistoryLog([]);
-                          localStorage.removeItem(STORAGE_KEYS.history);
-                          setConfirmClearHistory(false);
-                          showToast('History cleared');
-                        }}
-                        className="cursor-pointer rounded-md border border-red-700 bg-red-950 px-2 py-1 text-[10px] font-bold text-red-200"
-                      >
-                        Confirm
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmClearHistory(false)}
-                        className="cursor-pointer rounded-md border border-[#1e2535] bg-[#080a0f] px-2 py-1 text-[10px] font-bold text-slate-300"
-                      >
-                        Cancel
-                      </button>
+            {(() => {
+              const tpCount = filteredHistory.filter(
+                (h) => h.outcome === 'TP1' || h.outcome === 'TP2' || h.outcome === 'TP3' || h.outcome === 'BE'
+              ).length;
+              const slCount = filteredHistory.filter((h) => h.outcome === 'SL').length;
+              return (
+                <section className="flex h-[480px] flex-col rounded-2xl border border-[#1e2535] bg-gradient-to-br from-[#161c28] to-[#0d111a] p-4 shadow-[0_12px_30px_rgba(0,0,0,0.22)]">
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <strong className="inline-flex items-center gap-1.5 text-[13px] text-white">
+                        <ListChecks className="h-4 w-4 text-amber-400" />
+                        <span>{t.signalHistory}</span>
+                      </strong>
+                      {(tpCount > 0 || slCount > 0) && (
+                        <span className="rounded-md border border-[#1e2535] bg-[#080a0f] px-2 py-0.5 font-mono text-[10px] font-bold">
+                          <span className="text-emerald-400">{tpCount} TP</span>
+                          <span className="mx-1 text-slate-500">·</span>
+                          <span className="text-red-400">{slCount} SL</span>
+                        </span>
+                      )}
                     </div>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmClearHistory(true)}
-                      className="cursor-pointer rounded-md border border-[#1e2535] bg-[#080a0f] px-2 py-1 text-[10px] font-bold text-slate-300 hover:border-amber-500"
-                    >
-                      Clear
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              <div className="flex flex-grow flex-col gap-2 overflow-y-auto pr-1">
-                {filteredHistory.length === 0 ? (
-                  <div className="py-10 text-center font-mono text-[11px] text-slate-500">
-                    No saved READY setups ({historyFilter}).
-                  </div>
-                ) : (
-                  filteredHistory.map((it, idx) => {
-                    const isBuy = it.type === 'BUY';
-                    const dk = it.desk || SYMBOL_SPECS[it.asset]?.desk || 'FOREX';
-                    return (
-                      <div
-                        key={`${it.asset}-${it.time}-${idx}`}
-                        className="flex items-center justify-between gap-2 rounded-xl border border-[#1e2535] bg-[#080a0f] p-2.5 text-[11px]"
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        value={historyFilter}
+                        onChange={(e) => setHistoryFilter(e.target.value as 'ALL' | 'FOREX' | 'CRYPTO')}
+                        className="rounded-lg border border-[#1e2535] bg-[#080a0f] px-2 py-1 font-mono text-[10px] font-bold text-slate-200 outline-none"
                       >
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <strong className="text-white">{it.asset}</strong>
-                            <span className={`font-mono text-[10px] font-bold ${dk === 'CRYPTO' ? 'text-purple-400' : 'text-amber-400'}`}>
-                              {dk}
-                            </span>
-                            <span className="font-mono text-[10px] text-slate-400">{it.tf}</span>
-                            <span className={`font-mono text-[10px] font-bold ${isBuy ? 'text-emerald-400' : 'text-red-400'}`}>
-                              {it.type}
-                            </span>
-                          </div>
-                          <div className="mt-1 font-mono text-[10px] text-slate-400">
-                            E: {it.entry} | TP1: {it.tp1} | SL: {it.sl}
-                          </div>
+                        <option value="ALL">All</option>
+                        <option value="FOREX">Forex/Gold</option>
+                        <option value="CRYPTO">Crypto</option>
+                      </select>
+                      {confirmClearHistory ? (
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSignalHistoryLog([]);
+                              localStorage.removeItem(STORAGE_KEYS.history);
+                              setConfirmClearHistory(false);
+                              showToast('History cleared');
+                            }}
+                            className="cursor-pointer rounded-md border border-red-700 bg-red-950 px-2 py-1 text-[10px] font-bold text-red-200"
+                          >
+                            Confirm
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmClearHistory(false)}
+                            className="cursor-pointer rounded-md border border-[#1e2535] bg-[#080a0f] px-2 py-1 text-[10px] font-bold text-slate-300"
+                          >
+                            Cancel
+                          </button>
                         </div>
-                        <div className="shrink-0 text-right font-mono text-[10px]">
-                          <div className="text-slate-500">
-                            {it.date} {it.time}
-                          </div>
-                          <div className="text-amber-400">{it.status || 'READY'}</div>
-                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmClearHistory(true)}
+                          className="cursor-pointer rounded-md border border-[#1e2535] bg-[#080a0f] px-2 py-1 text-[10px] font-bold text-slate-300 hover:border-amber-500"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-grow flex-col gap-2 overflow-y-auto pr-1">
+                    {filteredHistory.length === 0 ? (
+                      <div className="py-10 text-center font-mono text-[11px] text-slate-500">
+                        No saved READY setups ({historyFilter}).
                       </div>
-                    );
-                  })
-                )}
-              </div>
-            </section>
+                    ) : (
+                      filteredHistory.map((it, idx) => {
+                        const isBuy = it.type === 'BUY';
+                        const dk = it.desk || SYMBOL_SPECS[it.asset]?.desk || 'FOREX';
+                        const oc = it.outcome;
+                        const isTpHit = oc === 'TP1' || oc === 'TP2' || oc === 'TP3' || oc === 'BE';
+                        const isSlHit = oc === 'SL';
+                        const isOpen = oc === 'OPEN';
+                        const outcomeLabel =
+                          it.outcomeText ||
+                          (oc === 'TP3'
+                            ? `${it.type} HIT TP3`
+                            : oc === 'TP2'
+                            ? `${it.type} HIT TP2`
+                            : oc === 'TP1'
+                            ? `${it.type} HIT TP1`
+                            : oc === 'BE'
+                            ? `${it.type} HIT TP1 · BE`
+                            : oc === 'SL'
+                            ? `${it.type} HIT SL`
+                            : oc === 'OPEN'
+                            ? `${it.type} ACTIVE`
+                            : it.status || `${it.type} READY`);
+                        const outcomeCls = isTpHit
+                          ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300'
+                          : isSlHit
+                          ? 'border-red-500/45 bg-red-500/15 text-red-300'
+                          : isOpen
+                          ? 'border-blue-500/40 bg-blue-500/15 text-blue-300'
+                          : 'border-[#1e2535] bg-[#121620] text-amber-300';
+                        return (
+                          <div
+                            key={`${it.id || it.asset}-${it.time}-${idx}`}
+                            className="flex items-center justify-between gap-2 rounded-xl border border-[#1e2535] bg-[#080a0f] p-2.5 text-[11px]"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <strong className="text-white">{it.asset}</strong>
+                                <span className={`font-mono text-[10px] font-bold ${dk === 'CRYPTO' ? 'text-purple-400' : 'text-amber-400'}`}>
+                                  {dk}
+                                </span>
+                                <span className="font-mono text-[10px] text-slate-400">{it.tf}</span>
+                                <span className={`font-mono text-[10px] font-bold ${isBuy ? 'text-emerald-400' : 'text-red-400'}`}>
+                                  {it.type}
+                                </span>
+                              </div>
+                              <div className="mt-1 font-mono text-[10px] text-slate-400">
+                                E: {it.entry} | TP1: {it.tp1} | SL: {it.sl}
+                                {it.exitPrice ? ` | Exit: ${it.exitPrice}` : ''}
+                              </div>
+                            </div>
+                            <div className="shrink-0 text-right font-mono text-[10px]">
+                              <div className="text-slate-500">
+                                {it.date} {it.time}
+                              </div>
+                              <div className={`mt-1 inline-block rounded border px-1.5 py-0.5 font-bold ${outcomeCls}`}>
+                                {outcomeLabel}
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </section>
+              );
+            })()}
 
             {/* 3 Fast Strategies */}
             <section className="rounded-2xl border border-amber-500/30 bg-gradient-to-br from-[#161c28] to-[#0d111a] p-4 shadow-[0_12px_30px_rgba(0,0,0,0.22)]">

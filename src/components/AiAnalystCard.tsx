@@ -90,9 +90,12 @@ export const AiAnalystCard: React.FC<AiAnalystCardProps> = ({
                 ? 'border-red-500/40 bg-red-500/10 text-red-300'
                 : 'border-[#1e2535] bg-[#080a0f] text-slate-400';
             const dirTxt = m.bias === 'BULLISH' ? 'BULL' : m.bias === 'BEARISH' ? 'BEAR' : 'FLAT';
+            const exhTxt = m.exhaustion && m.exhaustion !== 'NONE' ? ` · ⚠${m.exhaustion}` : '';
             return (
               <span key={m.tf} className={`rounded-md border px-1.5 py-0.5 font-bold ${colorCls}`}>
                 {m.tf} {dirTxt}
+                {m.strategy ? ` · ${m.strategy}` : ''}
+                {exhTxt}
               </span>
             );
           })}

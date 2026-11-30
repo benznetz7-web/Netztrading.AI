@@ -65,6 +65,9 @@ export interface MtfSnapshot {
   r1: number | null;
   s1: number | null;
   ictNote: string;
+  strategy?: string;
+  exhaustion?: 'OVERBOUGHT' | 'OVERSOLD' | 'NEAR_R1' | 'NEAR_S1' | 'NONE';
+  confidence?: number;
 }
 
 export interface QuoteData {
@@ -271,6 +274,7 @@ export interface SignalOutput {
   locked: boolean;
   reversalWarning: boolean;
   reversalInfo?: SRReversalInfo;
+  exhaustionAlert?: string | null;
   tp1Hit: boolean;
   tp2Hit: boolean;
   closedCount: number;
@@ -323,7 +327,10 @@ export interface WalkForwardStats {
   maxLossStreak?: number;
 }
 
+export type HistoryOutcome = 'OPEN' | 'TP1' | 'TP2' | 'TP3' | 'SL' | 'BE' | 'CLOSED';
+
 export interface HistoryEntry {
+  id?: string;
   time: string;
   date: string;
   asset: string;
@@ -335,6 +342,9 @@ export interface HistoryEntry {
   tp1: string;
   sl: string;
   status: string;
+  outcome?: HistoryOutcome;
+  outcomeText?: string;
+  exitPrice?: string;
 }
 
 export interface RiskLedger {
