@@ -173,3 +173,83 @@ export function aggregateWeeklyFromDaily(
     formingBar: weeks.find((w) => w.isOpen) || null,
   };
 }
+
+export function calculateVortex(
+  c: CandleBar[],
+  p = 14
+): { viPlus: number; viMinus: number; prevPlus: number; prevMinus: number; spread: number } | null {
+  if (!c || c.length < p + 2) return null;
+  const n = c.length;
+  const calcAt = (endIdx: number) => {
+    let sumTr = 0;
+    let sumVmP = 0;
+    let sumVmM = 0;
+    for (let i = endIdx - p + 1; i <= endIdx; i++) {
+      const cur = c[i];
+      const prev = c[i - 1];
+      const tr = Math.max(cur.high - cur.low, Math.abs(cur.high - prev.close), Math.abs(cur.low - prev.close));
+      sumTr += tr;
+      sumVmP += Math.abs(cur.high - prev.low);
+      sumVmM += Math.abs(cur.low - prev.high);
+    }
+    if (!(sumTr > 0)) return { vp: 1, vm: 1 };
+    return { vp: sumVmP / sumTr, vm: sumVmM / sumTr };
+  };
+  const cur = calcAt(n - 1);
+  const prev = calcAt(n - 2);
+  return {
+    viPlus: cur.vp,
+    viMinus: cur.vm,
+    prevPlus: prev.vp,
+    prevMinus: prev.vm,
+    spread: cur.vp - cur.vm,
+  };
+}
+
+export function calculateChandelierExit(
+  c: CandleBar[],
+  atrSeries: number[],
+  length = 22,
+  mult = 2.5
+): { side: 'BUY' | 'SELL'; stop: number; longStop: number; shortStop: number } | null {
+  if (!c || c.length < length + 2 || !atrSeries.length) return null;
+  const offset = c.length - atrSeries.length;
+  let dir: 1 | -1 = 1;
+  let longStop = 0;
+  let shortStop = 0;
+  let prevLongStop = 0;
+  let prevShortStop = 0;
+
+  for (let i = length - 1; i < c.length; i++) {
+    const atrIdx = Math.max(0, Math.min(atrSeries.length - 1, i - offset));
+    const atrVal = atrSeries[atrIdx] || 0;
+    let hh = -Infinity;
+    let ll = Infinity;
+    for (let k = i - length + 1; k <= i; k++) {
+      if (c[k].high > hh) hh = c[k].high;
+      if (c[k].low < ll) ll = c[k].low;
+    }
+    const rawLong = hh - atrVal * mult;
+    const rawShort = ll + atrVal * mult;
+    if (i === length - 1) {
+      longStop = rawLong;
+      shortStop = rawShort;
+      dir = c[i].close >= (hh + ll) / 2 ? 1 : -1;
+    } else {
+      longStop = c[i - 1].close > prevLongStop ? Math.max(rawLong, prevLongStop) : rawLong;
+      shortStop = c[i - 1].close < prevShortStop ? Math.min(rawShort, prevShortStop) : rawShort;
+      if (c[i].close > prevShortStop) dir = 1;
+      else if (c[i].close < prevLongStop) dir = -1;
+    }
+    prevLongStop = longStop;
+    prevShortStop = shortStop;
+  }
+
+  return {
+    side: dir === 1 ? 'BUY' : 'SELL',
+    stop: dir === 1 ? longStop : shortStop,
+    longStop,
+    shortStop,
+  };
+}
+

@@ -153,6 +153,21 @@ export interface FVGAnalysis {
   label: string;
 }
 
+export interface StructurePivot {
+  index: number;
+  price: number;
+  tag: 'HH' | 'HL' | 'LH' | 'LL' | 'SH' | 'SL';
+}
+
+export interface LiquiditySweepInfo {
+  side: 'BUY' | 'SELL';
+  poolName: string;
+  poolPrice: number;
+  barIndex: number;
+  sharpReversal: boolean;
+  label: string;
+}
+
 export interface MarketStructure {
   type: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
   kind: string;
@@ -161,6 +176,11 @@ export interface MarketStructure {
   swingLow?: number | null;
   eqHigh: number | null;
   eqLow: number | null;
+  bslPool?: number | null;
+  sslPool?: number | null;
+  bosLevel?: { price: number; index: number; kind: 'BOS' | 'CHoCH'; type: 'BULLISH' | 'BEARISH' } | null;
+  pivots?: StructurePivot[];
+  liquiditySweep?: LiquiditySweepInfo | null;
   sweep: { type: string; level: number; label: string } | null;
   inPullback?: boolean;
   label: string;
@@ -233,6 +253,20 @@ export interface AiAnalysisResult {
   modelUsed?: string;
 }
 
+export interface DeepConfluenceInfo {
+  ema50: number | null;
+  ema200: number | null;
+  emaStack: 'BULL_STACK' | 'BEAR_STACK' | 'PULLBACK' | 'MIXED';
+  vortex: { viPlus: number; viMinus: number; trend: 'BULL' | 'BEAR' | 'FLAT'; cross: 'BULL' | 'BEAR' | 'NONE' } | null;
+  rsi55: number | null;
+  rsiRegime: 'BULL' | 'BEAR' | 'NEUTRAL';
+  chandelier: { side: 'BUY' | 'SELL'; stop: number } | null;
+  ictChain: 'FVG_OB_DEMAND' | 'FVG_OB_SUPPLY' | 'SWEEP_REVERSAL' | 'NONE';
+  bsl: number | null;
+  ssl: number | null;
+  detailTags: string[];
+}
+
 export interface SignalOutput {
   asset: string;
   tf: TimeframeKey;
@@ -270,6 +304,7 @@ export interface SignalOutput {
   structure: MarketStructure;
   ob: BlockZone;
   breaker: BlockZone;
+  deepAnalysis?: DeepConfluenceInfo;
   riskCalc: RiskCalcResult | null;
   locked: boolean;
   reversalWarning: boolean;

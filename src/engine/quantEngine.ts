@@ -4,10 +4,12 @@ import type {
   CandleBar,
   ComputedSymbolSpec,
   DangerInfo,
+  DeepConfluenceInfo,
   FVGAnalysis,
   FVGZone,
   KeyLevelPoint,
   KeyLevels,
+  LiquiditySweepInfo,
   MarketStructure,
   MtfSnapshot,
   ProviderType,
@@ -17,6 +19,7 @@ import type {
   RiskConfig,
   SignalOutput,
   SRReversalInfo,
+  StructurePivot,
   SymbolSpec,
   TimeframeKey,
   WalkForwardStats,
@@ -24,11 +27,13 @@ import type {
 import {
   calculateADX,
   calculateATRSeries,
+  calculateChandelierExit,
   calculateEfficiencyRatio,
   calculateEMASeries,
   calculateMACD,
   calculateRSI,
   calculateSqueezeAndBands,
+  calculateVortex,
   fmtPrice,
 } from './indicators';
 
@@ -178,18 +183,18 @@ export function classifyMarketRegimeAndDanger(
 
   let tier: DangerInfo['tier'] = 'CLEAN';
   let riskScale = 1.0;
-  let tp1R = 0.90;
-  let tp2R = 1.65;
+  let tp1R = 1.05;
+  let tp2R = 1.85;
   if (dangerPct >= 50) {
     tier = 'HIGH DANGER';
     riskScale = 0.35;
-    tp1R = 0.80;
-    tp2R = 1.35;
+    tp1R = 0.85;
+    tp2R = 1.45;
   } else if (dangerPct >= 25) {
     tier = 'CAUTION';
     riskScale = 0.50;
-    tp1R = 0.85;
-    tp2R = 1.50;
+    tp1R = 0.95;
+    tp2R = 1.65;
   }
 
   return {
@@ -451,29 +456,34 @@ export function detectSRReversal(
     const rng = Math.max(1e-9, bar.high - bar.low);
     const body = Math.abs(bar.close - bar.open);
     const upperWick = bar.high - Math.max(bar.open, bar.close);
-    const bearEngulf = bar.close < bar.open && prior.close > prior.open && bar.close <= prior.open && body >= rng * 0.30;
+    const bearEngulf = bar.close < bar.open && prior.close > prior.open && bar.close <= prior.open && body >= rng * 0.38;
     const upperReject = upperWick >= Math.max(body * 1.15, rng * 0.36);
-    const strongBearTurn = bar.close < bar.open && body >= rng * 0.52 && (rsi14 !== null && rsi14 >= 62);
-    return bearEngulf || upperReject || strongBearTurn;
+    const strongBearTurn = bar.close < bar.open && body >= rng * 0.54 && (rsi14 !== null && rsi14 >= 62);
+    return (bearEngulf || upperReject || strongBearTurn) && (rsi14 === null || rsi14 >= 52);
   };
 
   const checkBullBounce = (bar: CandleBar, prior: CandleBar) => {
     const rng = Math.max(1e-9, bar.high - bar.low);
     const body = Math.abs(bar.close - bar.open);
     const lowerWick = Math.min(bar.open, bar.close) - bar.low;
-    const bullEngulf = bar.close > bar.open && prior.close < prior.open && bar.close >= prior.open && body >= rng * 0.30;
+    const bullEngulf = bar.close > bar.open && prior.close < prior.open && bar.close >= prior.open && body >= rng * 0.38;
     const lowerReject = lowerWick >= Math.max(body * 1.15, rng * 0.36);
-    const strongBullTurn = bar.close > bar.open && body >= rng * 0.52 && (rsi14 !== null && rsi14 <= 38);
-    return bullEngulf || lowerReject || strongBullTurn;
+    const strongBullTurn = bar.close > bar.open && body >= rng * 0.54 && (rsi14 !== null && rsi14 <= 38);
+    return (bullEngulf || lowerReject || strongBullTurn) && (rsi14 === null || rsi14 <= 48);
   };
 
+  const isQualityRes = (pts: { touches: number; tags: string } | null | undefined) =>
+    !pts || pts.touches >= 2 || /PDH|EQH|H1|H4/.test(pts.tags);
+  const isQualitySup = (pts: { touches: number; tags: string } | null | undefined) =>
+    !pts || pts.touches >= 2 || /PDL|EQL|H1|H4/.test(pts.tags);
+
   const resZones: Array<{ name: string; price: number }> = [];
-  if (keyLevels.r1) resZones.push({ name: 'R1', price: keyLevels.r1.price });
+  if (keyLevels.r1 && isQualityRes(keyLevels.r1)) resZones.push({ name: 'R1', price: keyLevels.r1.price });
   if (keyLevels.pdh) resZones.push({ name: 'PDH', price: keyLevels.pdh });
-  if (keyLevels.r2) resZones.push({ name: 'R2', price: keyLevels.r2.price });
+  if (keyLevels.r2 && isQualityRes(keyLevels.r2)) resZones.push({ name: 'R2', price: keyLevels.r2.price });
 
   for (const rz of resZones) {
-    const touchedRes = Math.max(last.high, curBar.high) >= rz.price - tol && liveMid <= rz.price + tol * 0.6;
+    const touchedRes = Math.max(last.high, curBar.high) >= rz.price - tol && liveMid <= rz.price + tol * 0.5;
     if (touchedRes && (checkBearReject(last, prev) || (formingBar && checkBearReject(formingBar, last)))) {
       return {
         active: true,
@@ -486,12 +496,12 @@ export function detectSRReversal(
   }
 
   const supZones: Array<{ name: string; price: number }> = [];
-  if (keyLevels.s1) supZones.push({ name: 'S1', price: keyLevels.s1.price });
+  if (keyLevels.s1 && isQualitySup(keyLevels.s1)) supZones.push({ name: 'S1', price: keyLevels.s1.price });
   if (keyLevels.pdl) supZones.push({ name: 'PDL', price: keyLevels.pdl });
-  if (keyLevels.s2) supZones.push({ name: 'S2', price: keyLevels.s2.price });
+  if (keyLevels.s2 && isQualitySup(keyLevels.s2)) supZones.push({ name: 'S2', price: keyLevels.s2.price });
 
   for (const sz of supZones) {
-    const touchedSup = Math.min(last.low, curBar.low) <= sz.price + tol && liveMid >= sz.price - tol * 0.6;
+    const touchedSup = Math.min(last.low, curBar.low) <= sz.price + tol && liveMid >= sz.price - tol * 0.5;
     if (touchedSup && (checkBullBounce(last, prev) || (formingBar && checkBullBounce(formingBar, last)))) {
       return {
         active: true,
@@ -529,6 +539,28 @@ export function analyzeMarketStructure(c: CandleBar[], atr: number, sym: string,
     ? swingLows[swingLows.length - 1]
     : { index: c.length - 4, price: Math.min(...c.slice(-15, -1).map((x) => x.low)) };
 
+  // Build explicit HH / HL / LH / LL structure pivots across recent swings
+  const pivots: StructurePivot[] = [];
+  for (let i = 0; i < swingHighs.length; i++) {
+    const cur = swingHighs[i];
+    const tag: StructurePivot['tag'] =
+      i === 0 ? 'SH' : cur.price >= swingHighs[i - 1].price ? 'HH' : 'LH';
+    pivots.push({ index: cur.index, price: cur.price, tag });
+  }
+  for (let i = 0; i < swingLows.length; i++) {
+    const cur = swingLows[i];
+    const tag: StructurePivot['tag'] =
+      i === 0 ? 'SL' : cur.price >= swingLows[i - 1].price ? 'HL' : 'LL';
+    pivots.push({ index: cur.index, price: cur.price, tag });
+  }
+  pivots.sort((a, b) => a.index - b.index);
+
+  // Buy-Side Liquidity (BSL $$$) & Sell-Side Liquidity (SSL $$$) pools
+  const recentHighPool = swingHighs.length ? Math.max(...swingHighs.slice(-4).map((s) => s.price)) : rH.price;
+  const recentLowPool = swingLows.length ? Math.min(...swingLows.slice(-4).map((s) => s.price)) : rL.price;
+  const bslPool = eqHigh ?? recentHighPool ?? null;
+  const sslPool = eqLow ?? recentLowPool ?? null;
+
   let seq = 'MIXED';
   let pb: 'BULLISH' | 'BEARISH' | 'NEUTRAL' = 'NEUTRAL';
   if (swingHighs.length >= 2 && swingLows.length >= 2) {
@@ -548,9 +580,53 @@ export function analyzeMarketStructure(c: CandleBar[], atr: number, sym: string,
   const last = c[c.length - 1];
   const prev = c[c.length - 2];
   let sweep: MarketStructure['sweep'] = null;
-  for (const b of [prev, last]) {
-    if (b.low < rL.price && b.close > rL.price) sweep = { type: 'BULLISH', level: rL.price, label: 'Bull Sweep' };
-    if (b.high > rH.price && b.close < rH.price) sweep = { type: 'BEARISH', level: rH.price, label: 'Bear Sweep' };
+  let liquiditySweep: LiquiditySweepInfo | null = null;
+  const bslPools: Array<{ name: string; price: number }> = [];
+  if (eqHigh) bslPools.push({ name: 'EQH', price: eqHigh });
+  if (rH && (!eqHigh || Math.abs(rH.price - eqHigh) > (atr || 1) * 0.15)) bslPools.push({ name: 'BSL', price: rH.price });
+  const sslPools: Array<{ name: string; price: number }> = [];
+  if (eqLow) sslPools.push({ name: 'EQL', price: eqLow });
+  if (rL && (!eqLow || Math.abs(rL.price - eqLow) > (atr || 1) * 0.15)) sslPools.push({ name: 'SSL', price: rL.price });
+
+  const lookBars = c.slice(-3);
+  for (let li = 0; li < lookBars.length; li++) {
+    const b = lookBars[li];
+    const barIndex = c.length - lookBars.length + li;
+    const rng = Math.max(1e-9, b.high - b.low);
+    const body = Math.abs(b.close - b.open);
+    const sharpBear = b.close < b.open && body >= rng * 0.35;
+    const sharpBull = b.close > b.open && body >= rng * 0.35;
+
+    for (const spPool of sslPools) {
+      if (b.low < spPool.price && b.close > spPool.price) {
+        sweep = { type: 'BULLISH', level: spPool.price, label: `${spPool.name} Sweep` };
+        if (sharpBull || last.close > b.open) {
+          liquiditySweep = {
+            side: 'BUY',
+            poolName: spPool.name,
+            poolPrice: spPool.price,
+            barIndex,
+            sharpReversal: sharpBull || (last.close > last.open && last.close > spPool.price),
+            label: `${spPool.name} Sweep (${fmtPrice(spPool.price, sym)})`,
+          };
+        }
+      }
+    }
+    for (const bsPool of bslPools) {
+      if (b.high > bsPool.price && b.close < bsPool.price) {
+        sweep = { type: 'BEARISH', level: bsPool.price, label: `${bsPool.name} Sweep` };
+        if (sharpBear || last.close < b.open) {
+          liquiditySweep = {
+            side: 'SELL',
+            poolName: bsPool.name,
+            poolPrice: bsPool.price,
+            barIndex,
+            sharpReversal: sharpBear || (last.close < last.open && last.close < bsPool.price),
+            label: `${bsPool.name} Sweep (${fmtPrice(bsPool.price, sym)})`,
+          };
+        }
+      }
+    }
   }
 
   const mm = (atr || 0) * 0.04;
@@ -563,32 +639,120 @@ export function analyzeMarketStructure(c: CandleBar[], atr: number, sym: string,
     if (sl && b.close < sl.price - mm) brk = { type: 'BEARISH', kind: pb === 'BULLISH' ? 'CHoCH' : 'BOS', level: sl.price, idx };
   }
 
+  const bosLevel = brk
+    ? { price: brk.level, index: brk.idx, kind: (brk.kind === 'CHoCH' ? 'CHoCH' : 'BOS') as 'BOS' | 'CHoCH', type: brk.type }
+    : null;
+  const recentPivots = pivots.slice(-8);
+
   if (brk?.type === 'BULLISH' && last.close >= rL.price) {
     const peak = Math.max(...c.slice(brk.idx).map((x) => x.high));
     const inPullback = last.close < peak - (atr || 0) * 0.15;
-    return { type: 'BULLISH', kind: brk.kind, swingSequence: seq, swingHigh: rH.price, swingLow: rL.price, eqHigh, eqLow, sweep, inPullback, label: `Bull ${brk.kind} (${seq})${inPullback ? ' · Pullback' : ''}` };
+    return {
+      type: 'BULLISH',
+      kind: brk.kind,
+      swingSequence: seq,
+      swingHigh: rH.price,
+      swingLow: rL.price,
+      eqHigh,
+      eqLow,
+      bslPool,
+      sslPool,
+      bosLevel,
+      pivots: recentPivots,
+      liquiditySweep,
+      sweep,
+      inPullback,
+      label: `Bull ${brk.kind} (${seq})${inPullback ? ' · Pullback' : ''}`,
+    };
   }
   if (brk?.type === 'BEARISH' && last.close <= rH.price) {
     const tr = Math.min(...c.slice(brk.idx).map((x) => x.low));
     const inPullback = last.close > tr + (atr || 0) * 0.15;
-    return { type: 'BEARISH', kind: brk.kind, swingSequence: seq, swingHigh: rH.price, swingLow: rL.price, eqHigh, eqLow, sweep, inPullback, label: `Bear ${brk.kind} (${seq})${inPullback ? ' · Pullback' : ''}` };
+    return {
+      type: 'BEARISH',
+      kind: brk.kind,
+      swingSequence: seq,
+      swingHigh: rH.price,
+      swingLow: rL.price,
+      eqHigh,
+      eqLow,
+      bslPool,
+      sslPool,
+      bosLevel,
+      pivots: recentPivots,
+      liquiditySweep,
+      sweep,
+      inPullback,
+      label: `Bear ${brk.kind} (${seq})${inPullback ? ' · Pullback' : ''}`,
+    };
   }
   if (pb === 'BULLISH' && last.close >= rL.price) {
-    return { type: 'BULLISH', kind: 'BOS', swingSequence: seq, swingHigh: rH.price, swingLow: rL.price, eqHigh, eqLow, sweep, inPullback: true, label: `Bull HH/HL > ${fmtPrice(rL.price, sym)}` };
+    return {
+      type: 'BULLISH',
+      kind: 'BOS',
+      swingSequence: seq,
+      swingHigh: rH.price,
+      swingLow: rL.price,
+      eqHigh,
+      eqLow,
+      bslPool,
+      sslPool,
+      bosLevel,
+      pivots: recentPivots,
+      liquiditySweep,
+      sweep,
+      inPullback: true,
+      label: `Bull HH/HL > ${fmtPrice(rL.price, sym)}`,
+    };
   }
   if (pb === 'BEARISH' && last.close <= rH.price) {
-    return { type: 'BEARISH', kind: 'BOS', swingSequence: seq, swingHigh: rH.price, swingLow: rL.price, eqHigh, eqLow, sweep, inPullback: true, label: `Bear LH/LL < ${fmtPrice(rH.price, sym)}` };
+    return {
+      type: 'BEARISH',
+      kind: 'BOS',
+      swingSequence: seq,
+      swingHigh: rH.price,
+      swingLow: rL.price,
+      eqHigh,
+      eqLow,
+      bslPool,
+      sslPool,
+      bosLevel,
+      pivots: recentPivots,
+      liquiditySweep,
+      sweep,
+      inPullback: true,
+      label: `Bear LH/LL < ${fmtPrice(rH.price, sym)}`,
+    };
   }
-  return { type: 'NEUTRAL', kind: 'NONE', swingSequence: seq, swingHigh: rH.price, swingLow: rL.price, eqHigh, eqLow, sweep, inPullback: false, label: `Range ${fmtPrice(rL.price, sym)}–${fmtPrice(rH.price, sym)}` };
+  return {
+    type: 'NEUTRAL',
+    kind: 'NONE',
+    swingSequence: seq,
+    swingHigh: rH.price,
+    swingLow: rL.price,
+    eqHigh,
+    eqLow,
+    bslPool,
+    sslPool,
+    bosLevel,
+    pivots: recentPivots,
+    liquiditySweep,
+    sweep,
+    inPullback: false,
+    label: `Range ${fmtPrice(rL.price, sym)}–${fmtPrice(rH.price, sym)}`,
+  };
 }
 
-export function detectOrderAndBreakerBlocks(c: CandleBar[], st: MarketStructure, sym: string): { ob: BlockZone; breaker: BlockZone } {
+export function detectOrderAndBreakerBlocks(c: CandleBar[], st: MarketStructure, sym: string, atr = 0): { ob: BlockZone; breaker: BlockZone } {
   let ob: BlockZone = { type: 'NONE', high: 0, low: 0, index: -1, retested: false, label: 'None' };
   let breaker: BlockZone = { type: 'NONE', high: 0, low: 0, index: -1, label: 'None' };
-  if (st.type === 'NEUTRAL') return { ob, breaker };
+  if (st.type === 'NEUTRAL' || c.length < 3) return { ob, breaker };
   const last = c[c.length - 1];
+  const prev = c[c.length - 2];
   for (let i = c.length - 2; i >= Math.max(1, c.length - 28); i--) {
     const x = c[i];
+    const xRange = Math.max(1e-9, x.high - x.low);
+    const tol = atr > 0 ? atr * 0.30 : xRange * 0.40;
     const isBullO = x.close < x.open;
     const isBearO = x.close > x.open;
     if (st.type === 'BULLISH' && isBullO && ob.type === 'NONE') {
@@ -596,28 +760,36 @@ export function detectOrderAndBreakerBlocks(c: CandleBar[], st: MarketStructure,
       for (let j = i + 1; j < c.length; j++) {
         if (c[j].close < x.low) { br = true; break; }
       }
-      if (!br) ob = { type: 'BULLISH', high: x.high, low: x.low, index: i, retested: last.low <= x.high && last.close >= x.low, label: `Demand OB ${fmtPrice(x.low, sym)}` };
+      if (!br) {
+        const retested = Math.min(last.low, prev.low) <= x.high + tol * 0.4 && last.close >= x.low && last.close > last.open;
+        ob = { type: 'BULLISH', high: x.high, low: x.low, index: i, retested, label: `Demand OB ${fmtPrice(x.low, sym)}` };
+      }
     }
     if (st.type === 'BEARISH' && isBearO && ob.type === 'NONE') {
       let br = false;
       for (let j = i + 1; j < c.length; j++) {
         if (c[j].close > x.high) { br = true; break; }
       }
-      if (!br) ob = { type: 'BEARISH', high: x.high, low: x.low, index: i, retested: last.high >= x.low && last.close <= x.high, label: `Supply OB ${fmtPrice(x.high, sym)}` };
+      if (!br) {
+        const retested = Math.max(last.high, prev.high) >= x.low - tol * 0.4 && last.close <= x.high && last.close < last.open;
+        ob = { type: 'BEARISH', high: x.high, low: x.low, index: i, retested, label: `Supply OB ${fmtPrice(x.high, sym)}` };
+      }
     }
     if (st.type === 'BULLISH' && isBearO && breaker.type === 'NONE') {
       let ca = false;
       for (let j = i + 1; j < c.length; j++) {
         if (c[j].close > x.high) { ca = true; break; }
       }
-      if (ca && last.close >= x.low) breaker = { type: 'BULLISH', high: x.high, low: x.low, index: i, label: 'Bull Breaker' };
+      const nearZone = Math.min(last.low, prev.low) <= x.high + tol && last.close >= x.low && last.close > last.open;
+      if (ca && nearZone) breaker = { type: 'BULLISH', high: x.high, low: x.low, index: i, label: 'Bull Breaker' };
     }
     if (st.type === 'BEARISH' && isBullO && breaker.type === 'NONE') {
       let cb = false;
       for (let j = i + 1; j < c.length; j++) {
         if (c[j].close < x.low) { cb = true; break; }
       }
-      if (cb && last.close <= x.high) breaker = { type: 'BEARISH', high: x.high, low: x.low, index: i, label: 'Bear Breaker' };
+      const nearZone = Math.max(last.high, prev.high) >= x.low - tol && last.close <= x.high && last.close < last.open;
+      if (cb && nearZone) breaker = { type: 'BEARISH', high: x.high, low: x.low, index: i, label: 'Bear Breaker' };
     }
   }
   return { ob, breaker };
@@ -688,16 +860,16 @@ export function detectFastAndKeyTriggers(
   const notChasedBull = !extremeSpike;
   const notChasedBear = !extremeSpike;
 
-  // S/R Bounce & S/R Breakout
-  const zoneTol = Math.max(atr * 0.65, last.close * 0.0005);
+  // S/R Bounce & S/R Breakout (ATR-scaled zone tolerance so M5 doesn't trigger phantom touches far from S1/R1)
+  const zoneTol = Math.max(atr * 0.45, last.close * 0.00015);
   const s1 = keyLevels.s1?.price;
   const r1 = keyLevels.r1?.price;
-  const strongBullCandle = last.close > last.open && body >= rng * 0.42;
-  const strongBearCandle = last.close < last.open && body >= rng * 0.42;
+  const strongBullCandle = last.close > last.open && body >= rng * 0.45;
+  const strongBearCandle = last.close < last.open && body >= rng * 0.45;
   const srBullBounce = Boolean(s1 && last.low <= s1 + zoneTol && last.close > s1 && (bullPin || bullEngulf || strongBullCandle));
   const srBearReject = Boolean(r1 && last.high >= r1 - zoneTol && last.close < r1 && (bearPin || bearEngulf || strongBearCandle));
-  const srBreakoutBull = Boolean(r1 && prev.close <= r1 && last.close > r1 && bullClose);
-  const srBreakoutBear = Boolean(s1 && prev.close >= s1 && last.close < s1 && bearClose);
+  const srBreakoutBull = Boolean(r1 && prev.close <= r1 && last.close > r1 + atr * 0.08 && strongBullCandle && macd.hist > 0);
+  const srBreakoutBear = Boolean(s1 && prev.close >= s1 && last.close < s1 - atr * 0.08 && strongBearCandle && macd.hist < 0);
 
   // Fast Strategy 1: Confirmed Trend Momentum (requires true EMA separation & directional expansion — never bare candle above entry in chop)
   const emaGap = Math.abs(e8 - e21);
@@ -707,8 +879,8 @@ export function detectFastAndKeyTriggers(
   const fastMomentumBear = e8 < e21 && emaGap >= atr * 0.14 && bearClose && (macdBear || (macd.hist < 0 && last.close < e8));
 
   // Fast Strategy 2: Squeeze Breakout
-  const squeezeBreakBull = sq.squeezePopUp && e8 >= e21 && bullClose;
-  const squeezeBreakBear = sq.squeezePopDown && e8 <= e21 && bearClose;
+  const squeezeBreakBull = sq.squeezePopUp && e8 >= e21 && bullClose && macd.hist >= 0;
+  const squeezeBreakBear = sq.squeezePopDown && e8 <= e21 && bearClose && macd.hist <= 0;
 
   // Strategy 3: Break & Retest
   const bullBreakRetest = Boolean(keyLevels.all.some((k) => prev.close > k.price && last.low <= k.price + zoneTol && last.close > k.price && bullClose));
@@ -763,7 +935,7 @@ export function evaluateHTFContext(bars: CandleBar[] | null, lbl: string, sym: s
   const macd = calculateMACD(cl);
   const sq = calculateSqueezeAndBands(cl, atr);
   const st = analyzeMarketStructure(bars, atr, sym, 14);
-  const { ob, breaker } = detectOrderAndBreakerBlocks(bars, st, sym);
+  const { ob, breaker } = detectOrderAndBreakerBlocks(bars, st, sym, atr);
   const fvg = analyzeFVGs(bars, atr, sym);
   const kl = extractKeyLevels(bars, null, null, atr, sym, lastClose);
   const tr = detectFastAndKeyTriggers(bars, kl, atr, e8, e21, macd, sq, st);
@@ -1064,22 +1236,114 @@ export function evaluateSetup(
   const closes = closedBars.map((c) => c.close);
   const e8S = calculateEMASeries(closes, 8);
   const e21S = calculateEMASeries(closes, 21);
+  const e50S = calculateEMASeries(closes, 50);
+  const e200S = calculateEMASeries(closes, 200);
   const e8 = e8S[e8S.length - 1];
   const e21 = e21S[e21S.length - 1];
+  const e50 = closedBars.length >= 30 ? e50S[e50S.length - 1] : null;
+  const e200 = closedBars.length >= 60 ? e200S[e200S.length - 1] : null;
   const rsi14 = calculateRSI(closes, 14);
+  const rsi55 = closes.length > 56 ? calculateRSI(closes, 55) : null;
   const atrS = calculateATRSeries(closedBars, 14);
   const atr14 = atrS.length ? atrS[atrS.length - 1] : quote.mid * 0.002;
   const macd = calculateMACD(closes);
   const sq = calculateSqueezeAndBands(closes, atr14);
+  const vortexRaw = calculateVortex(closedBars, 14);
+  const chandelierRaw = calculateChandelierExit(closedBars, atrS, 22, 2.5);
   const { regime, danger } = classifyMarketRegimeAndDanger(closedBars, atrS, quote.spread, prof.maxSpreadRatioAtr, sq.squeezeOn);
   const h4Bars = ctx.mtfBars?.H4 || null;
   const keyLevels = extractKeyLevels(closedBars, d1Bars, h1Bars, atr14, symbol, quote.mid, h4Bars);
   const st = analyzeMarketStructure(closedBars, atr14, symbol, prof.bosLookback);
-  const { ob, breaker } = detectOrderAndBreakerBlocks(closedBars, st, symbol);
+  const { ob, breaker } = detectOrderAndBreakerBlocks(closedBars, st, symbol, atr14);
   const fvg = analyzeFVGs(closedBars, atr14, symbol);
   const tr = detectFastAndKeyTriggers(closedBars, keyLevels, atr14, e8, e21, macd, sq, st);
   const srRev = detectSRReversal(closedBars, formingBar, quote.mid, keyLevels, atr14, rsi14, symbol);
   const mtf = evaluateMultiTimeframeContext(tf, ctx.mtfBars, htfBars, h1Bars, d1Bars, symbol);
+
+  // Deep Confluence Metrics (EMA 21/50/200 stack + Vortex VI(14) + RSI(14 vs 55) + Chandelier Exit + FVG/OB/Sweep Chain)
+  const emaStack: DeepConfluenceInfo['emaStack'] =
+    e50 !== null && e200 !== null
+      ? e21 > e50 && e50 > e200
+        ? 'BULL_STACK'
+        : e21 < e50 && e50 < e200
+        ? 'BEAR_STACK'
+        : 'PULLBACK'
+      : e50 !== null
+      ? e21 > e50
+        ? 'BULL_STACK'
+        : e21 < e50
+        ? 'BEAR_STACK'
+        : 'MIXED'
+      : 'MIXED';
+  const vortex: DeepConfluenceInfo['vortex'] = vortexRaw
+    ? {
+        viPlus: Number(vortexRaw.viPlus.toFixed(3)),
+        viMinus: Number(vortexRaw.viMinus.toFixed(3)),
+        trend:
+          Math.abs(vortexRaw.spread) < 0.03
+            ? 'FLAT'
+            : vortexRaw.viPlus > vortexRaw.viMinus
+            ? 'BULL'
+            : 'BEAR',
+        cross:
+          vortexRaw.prevPlus <= vortexRaw.prevMinus && vortexRaw.viPlus > vortexRaw.viMinus
+            ? 'BULL'
+            : vortexRaw.prevMinus <= vortexRaw.prevPlus && vortexRaw.viMinus > vortexRaw.viPlus
+            ? 'BEAR'
+            : 'NONE',
+      }
+    : null;
+  const rsiRegime: DeepConfluenceInfo['rsiRegime'] =
+    rsi14 !== null && rsi55 !== null
+      ? rsi14 >= rsi55 + 1.5
+        ? 'BULL'
+        : rsi14 <= rsi55 - 1.5
+        ? 'BEAR'
+        : 'NEUTRAL'
+      : rsi14 !== null
+      ? rsi14 >= 53
+        ? 'BULL'
+        : rsi14 <= 47
+        ? 'BEAR'
+        : 'NEUTRAL'
+      : 'NEUTRAL';
+  const fvgObDemand =
+    st.type === 'BULLISH' &&
+    ob.type === 'BULLISH' &&
+    Boolean(ob.retested || (fvg.retestedBullFvg && fvg.latestBull && ob.high >= fvg.latestBull.bottom - atr14 * 1.2));
+  const fvgObSupply =
+    st.type === 'BEARISH' &&
+    ob.type === 'BEARISH' &&
+    Boolean(ob.retested || (fvg.retestedBearFvg && fvg.latestBear && ob.low <= fvg.latestBear.top + atr14 * 1.2));
+  const ictChain: DeepConfluenceInfo['ictChain'] = fvgObDemand
+    ? 'FVG_OB_DEMAND'
+    : fvgObSupply
+    ? 'FVG_OB_SUPPLY'
+    : st.liquiditySweep?.sharpReversal
+    ? 'SWEEP_REVERSAL'
+    : 'NONE';
+  const bslPool = st.bslPool ?? keyLevels.eqHigh ?? keyLevels.pdh ?? keyLevels.r1?.price ?? null;
+  const sslPool = st.sslPool ?? keyLevels.eqLow ?? keyLevels.pdl ?? keyLevels.s1?.price ?? null;
+  const detailTags: string[] = [];
+  if (emaStack === 'BULL_STACK') detailTags.push('EMA 21>50>200');
+  else if (emaStack === 'BEAR_STACK') detailTags.push('EMA 21<50<200');
+  if (vortex && vortex.trend !== 'FLAT') detailTags.push(`VI ${vortex.trend}${vortex.cross !== 'NONE' ? ' CROSS' : ''}`);
+  if (rsi55 !== null && rsi14 !== null) detailTags.push(`RSI ${rsi14.toFixed(0)}/${rsi55.toFixed(0)}`);
+  if (chandelierRaw) detailTags.push(`CE ${chandelierRaw.side}`);
+  if (ictChain !== 'NONE') detailTags.push(ictChain.replace(/_/g, ' '));
+  const deepAnalysis: DeepConfluenceInfo = {
+    ema50: e50,
+    ema200: e200,
+    emaStack,
+    vortex,
+    rsi55,
+    rsiRegime,
+    chandelier: chandelierRaw ? { side: chandelierRaw.side, stop: chandelierRaw.stop } : null,
+    ictChain,
+    bsl: bslPool,
+    ssl: sslPool,
+    detailTags,
+  };
 
   // Sideways / Chop detection: flat tangled EMA 8/21, tight overlapping range box, or low ADX+ER
   const e21Prev4 = e21S[Math.max(0, e21S.length - 5)];
@@ -1090,21 +1354,23 @@ export function evaluateSetup(
     atr14 > 0
       ? (Math.max(...recent12.map((b) => b.high)) - Math.min(...recent12.map((b) => b.low))) / atr14
       : 3;
-  const isTangledEma = emaGapAtr < 0.20 && emaSlopeAtr < 0.15 && (regime.adx < 22 || regime.er < 0.20);
-  const isTightBox = boxSpanAtr < 2.6 && st.type === 'NEUTRAL' && (regime.adx < 22 || regime.er < 0.20);
-  const isLowQualityChop = (regime.adx < 18.5 && regime.er < 0.22) || (regime.er < 0.12 && emaGapAtr < 0.22);
+  const lastBar = closedBars[closedBars.length - 1];
+  const lastBodyAtr = atr14 > 0 ? Math.abs(lastBar.close - lastBar.open) / atr14 : 0;
+  const isTangledEma = emaGapAtr < 0.20 && emaSlopeAtr < 0.15 && (regime.adx < 22 || regime.er < 0.22);
+  const isTightBox = boxSpanAtr < 2.6 && st.type === 'NEUTRAL' && (regime.adx < 22 || regime.er < 0.22);
+  const cleanSqPop = (sq.squeezePopUp || sq.squeezePopDown) && lastBodyAtr >= 0.48 && regime.er >= 0.19;
+  const isLowQualityChop = (regime.adx < 19 && regime.er < 0.24) || (regime.er < 0.20 && !cleanSqPop);
   const hasBoundaryBreakout =
-    (srRev.active && boxSpanAtr >= 2.2) ||
+    (srRev.active && boxSpanAtr >= 2.4 && regime.er >= 0.24 && regime.adx >= 17) ||
     tr.squeezeBreakBull ||
     tr.squeezeBreakBear ||
     tr.srBreakoutBull ||
     tr.srBreakoutBear ||
-    Boolean(st.sweep && st.kind === 'CHoCH');
+    Boolean(st.sweep && st.kind === 'CHoCH' && regime.er >= 0.22);
   const sidewayBlocked = (isLowQualityChop || isTangledEma || isTightBox) && !hasBoundaryBreakout;
 
   // Overextension & post-rally reversal detection (blocks chasing late BUYs after a prolonged high rally, not fresh turnarounds)
   const stretchAtr = atr14 > 0 ? (quote.mid - e21) / atr14 : 0;
-  const lastBar = closedBars[closedBars.length - 1];
   const lastRng = Math.max(1e-9, lastBar.high - lastBar.low);
   const upperWickRatio = (lastBar.high - Math.max(lastBar.open, lastBar.close)) / lastRng;
   const lowerWickRatio = (Math.min(lastBar.open, lastBar.close) - lastBar.low) / lastRng;
@@ -1126,27 +1392,45 @@ export function evaluateSetup(
   const hardOverextendedBear =
     (sustainedBear && rsi14 !== null && rsi14 <= 26 && rsi14 > 0.5 && bearExhaustionPA) ||
     (sustainedBear && rsi14 !== null && rsi14 <= 32 && rsi14 > 0.5 && bearExhaustionPA && (stretchAtr < -1.95 || mtf.primaryExhaustion === 'OVERSOLD'));
+  // Block chasing continuation trades right into an exhausted RSI climax when market is not an ultra-clean linear trend (ER < 0.80)
+  const climaxChasingBull =
+    rsi14 !== null &&
+    ((rsi14 >= 72 && rsi14 < 99.5 && regime.er < 0.80) ||
+      (rsi14 >= 69 && rsi14 < 99.5 && regime.er < 0.50 && stretchAtr > 1.75)) &&
+    !(srRev.active && srRev.side === 'BUY');
+  const climaxChasingBear =
+    rsi14 !== null &&
+    ((rsi14 <= 28.8 && rsi14 > 0.5 && regime.er < 0.80) ||
+      (rsi14 <= 31 && rsi14 > 0.5 && regime.er < 0.50 && stretchAtr < -1.75)) &&
+    !(srRev.active && srRev.side === 'SELL');
   const htfR1 = mtf.snapshots[0]?.r1 ?? null;
   const htfS1 = mtf.snapshots[0]?.s1 ?? null;
   const brokePastHtfR1 = Boolean(htfR1 && quote.mid > htfR1 + atr14 * 0.12);
   const brokePastHtfS1 = Boolean(htfS1 && quote.mid < htfS1 - atr14 * 0.12);
   const nearWallCautionBull = e8 >= e21 && mtf.primaryExhaustion === 'NEAR_R1' && !tr.srBreakoutBull && !brokePastHtfR1 && (rsi14 === null || rsi14 >= 58);
   const nearWallCautionBear = e8 <= e21 && mtf.primaryExhaustion === 'NEAR_S1' && !tr.srBreakoutBear && !brokePastHtfS1 && (rsi14 === null || rsi14 <= 42);
-  const overextendedBull = hardOverextendedBull || nearWallCautionBull;
-  const overextendedBear = hardOverextendedBear || nearWallCautionBear;
+  const overextendedBull = hardOverextendedBull || nearWallCautionBull || climaxChasingBull;
+  const overextendedBear = hardOverextendedBear || nearWallCautionBear || climaxChasingBear;
 
-  // Strategy Conviction Scoring: anchored to S/R, ICT (FVG/OB/Breaker/Sweep/BOS), Squeeze, and MTF Strategy Alignment
+  // Strategy Conviction Scoring: anchored to S/R, ICT (FVG+OB Demand/Supply, Breaker, Sweep, BOS), Vortex, EMA Stack, Chandelier, and MTF
   const bullRanked: Array<{ pts: number; name: string }> = [];
   let bScore = 0;
   if (srRev.active && srRev.side === 'BUY') { bullRanked.push({ pts: 34, name: `S/R REV ${srRev.zoneName}` }); bScore += 34; }
   if (tr.squeezeBreakBull) { bullRanked.push({ pts: 30, name: 'SQUEEZE BREAK' }); bScore += 30; }
   if (tr.srBullBounce) { bullRanked.push({ pts: 28, name: 'S/R BOUNCE' }); bScore += 28; }
   if (tr.srBreakoutBull || tr.bullBreakRetest) { bullRanked.push({ pts: 27, name: 'S/R BREAKOUT' }); bScore += 27; }
-  if (st.sweep?.type === 'BULLISH') { bullRanked.push({ pts: 24, name: 'ICT SWEEP' }); bScore += 24; }
-  if (fvg.retestedBullFvg || (ob.type === 'BULLISH' && ob.retested) || breaker.type === 'BULLISH') {
+  if (fvgObDemand) { bullRanked.push({ pts: 26, name: 'FVG+OB DEMAND' }); bScore += 24; }
+  else if (fvg.retestedBullFvg || (ob.type === 'BULLISH' && ob.retested) || breaker.type === 'BULLISH') {
     const ictName = fvg.retestedBullFvg ? 'ICT FVG RETEST' : ob.retested ? 'ICT OB RETEST' : 'ICT BREAKER';
     bullRanked.push({ pts: 22, name: ictName });
     bScore += 22;
+  }
+  if (st.liquiditySweep?.side === 'BUY' && st.liquiditySweep.sharpReversal) {
+    bullRanked.push({ pts: 25, name: `${st.liquiditySweep.poolName} SWEEP` });
+    bScore += 24;
+  } else if (st.sweep?.type === 'BULLISH') {
+    bullRanked.push({ pts: 24, name: 'ICT SWEEP' });
+    bScore += 24;
   }
   if (tr.fastMomentumBull && trendMomentumReady) {
     bullRanked.push({ pts: 24, name: 'TREND MOMENTUM' });
@@ -1154,6 +1438,10 @@ export function evaluateSetup(
   }
   if (st.type === 'BULLISH') { bullRanked.push({ pts: 16, name: `ICT ${st.kind}` }); bScore += 16; }
   if (e8 > e21 && emaGapAtr >= 0.16) bScore += 12;
+  if (emaStack === 'BULL_STACK') bScore += 3;
+  if (vortex?.trend === 'BULL') bScore += 3;
+  if (rsiRegime === 'BULL') bScore += 2;
+  if (chandelierRaw?.side === 'BUY') bScore += 2;
   bScore += mtf.wB;
   if (mtf.macroBias === 'BULLISH') bScore += mtf.primaryBias === 'BULLISH' ? 8 : 5;
   if (rsi14 !== null && rsi14 >= 42 && rsi14 < 69) bScore += 8;
@@ -1169,11 +1457,18 @@ export function evaluateSetup(
   if (tr.squeezeBreakBear) { bearRanked.push({ pts: 30, name: 'SQUEEZE BREAK' }); sScore += 30; }
   if (tr.srBearReject) { bearRanked.push({ pts: 28, name: 'S/R REJECT' }); sScore += 28; }
   if (tr.srBreakoutBear || tr.bearBreakRetest) { bearRanked.push({ pts: 27, name: 'S/R BREAKOUT' }); sScore += 27; }
-  if (st.sweep?.type === 'BEARISH') { bearRanked.push({ pts: 24, name: 'ICT SWEEP' }); sScore += 24; }
-  if (fvg.retestedBearFvg || (ob.type === 'BEARISH' && ob.retested) || breaker.type === 'BEARISH') {
+  if (fvgObSupply) { bearRanked.push({ pts: 26, name: 'FVG+OB SUPPLY' }); sScore += 24; }
+  else if (fvg.retestedBearFvg || (ob.type === 'BEARISH' && ob.retested) || breaker.type === 'BEARISH') {
     const ictName = fvg.retestedBearFvg ? 'ICT FVG RETEST' : ob.retested ? 'ICT OB RETEST' : 'ICT BREAKER';
     bearRanked.push({ pts: 22, name: ictName });
     sScore += 22;
+  }
+  if (st.liquiditySweep?.side === 'SELL' && st.liquiditySweep.sharpReversal) {
+    bearRanked.push({ pts: 25, name: `${st.liquiditySweep.poolName} SWEEP` });
+    sScore += 24;
+  } else if (st.sweep?.type === 'BEARISH') {
+    bearRanked.push({ pts: 24, name: 'ICT SWEEP' });
+    sScore += 24;
   }
   if (tr.fastMomentumBear && trendMomentumReady) {
     bearRanked.push({ pts: 24, name: 'TREND MOMENTUM' });
@@ -1181,6 +1476,10 @@ export function evaluateSetup(
   }
   if (st.type === 'BEARISH') { bearRanked.push({ pts: 16, name: `ICT ${st.kind}` }); sScore += 16; }
   if (e8 < e21 && emaGapAtr >= 0.16) sScore += 12;
+  if (emaStack === 'BEAR_STACK') sScore += 3;
+  if (vortex?.trend === 'BEAR') sScore += 3;
+  if (rsiRegime === 'BEAR') sScore += 2;
+  if (chandelierRaw?.side === 'SELL') sScore += 2;
   sScore += mtf.wS;
   if (mtf.macroBias === 'BEARISH') sScore += mtf.primaryBias === 'BEARISH' ? 8 : 5;
   if (rsi14 !== null && rsi14 <= 58 && rsi14 > 31) sScore += 8;
@@ -1198,21 +1497,20 @@ export function evaluateSetup(
 
   const buildLvl = (side: 'BUY' | 'SELL') => {
     const entry = side === 'BUY' ? quote.ask : quote.bid;
-    const minD = Math.max(atr14 * 1.15, spec.tickSize * 6);
-    const maxReasonableSL = atr14 * 2.35;
+    const minD = Math.max(atr14 * 1.45, spec.tickSize * 6);
+    const maxReasonableSL = atr14 * 2.55;
     if (side === 'BUY') {
       const nearS1 = keyLevels.s1 && entry - keyLevels.s1.price <= maxReasonableSL ? keyLevels.s1.price : null;
       const demandLow = ob.type === 'BULLISH' && entry - ob.low <= maxReasonableSL ? ob.low : null;
       const base = nearS1 || demandLow || (st.swingLow && entry - st.swingLow <= maxReasonableSL ? st.swingLow : r3L);
-      // 0.42*ATR buffer keeps SL outside normal liquidity-sweep wicks to improve TP-before-SL hit rate
-      const dist = Math.min(maxReasonableSL, Math.max(minD, entry - (base - atr14 * 0.42)));
+      // 0.55*ATR buffer keeps SL outside liquidity-sweep wicks so TP1 hits before noise sweeps
+      const dist = Math.min(maxReasonableSL, Math.max(minD, entry - (base - atr14 * 0.55)));
       const sl = entry - dist;
       const rawTp1 = entry + dist * danger.tp1R;
-      // Keep TP1 cleanly inside major R1 wall if ceiling sits in [0.64*dist, rawTp1] so TP1 fills before reversal without breaking Net R:R
       const structR = keyLevels.r1 && keyLevels.r1.touches >= 3 ? keyLevels.r1.price : null;
       const tp1 =
-        structR && structR > entry + dist * 0.64 && structR < rawTp1
-          ? Math.max(entry + dist * 0.64, structR - atr14 * 0.10)
+        structR && structR > entry + dist * 0.80 && structR < rawTp1
+          ? Math.max(entry + dist * 0.80, structR - atr14 * 0.10)
           : rawTp1;
       const tp2 = entry + dist * danger.tp2R;
       const tp3 =
@@ -1220,19 +1518,19 @@ export function evaluateSetup(
           ? keyLevels.r1.price
           : keyLevels.r2 && keyLevels.r2.price > tp2
           ? keyLevels.r2.price
-          : entry + dist * 2.4;
+          : entry + dist * 2.6;
       return { entry, sl, tp1, tp2, tp3, dist, entryZone: `${fmtPrice(Math.min(entry, e8), symbol)}–${fmtPrice(entry, symbol)}` };
     }
     const nearR1 = keyLevels.r1 && keyLevels.r1.price - entry <= maxReasonableSL ? keyLevels.r1.price : null;
     const supplyHigh = ob.type === 'BEARISH' && ob.high - entry <= maxReasonableSL ? ob.high : null;
     const base = nearR1 || supplyHigh || (st.swingHigh && st.swingHigh - entry <= maxReasonableSL ? st.swingHigh : r3H);
-    const dist = Math.min(maxReasonableSL, Math.max(minD, base + atr14 * 0.42 - entry));
+    const dist = Math.min(maxReasonableSL, Math.max(minD, base + atr14 * 0.55 - entry));
     const sl = entry + dist;
     const rawTp1 = entry - dist * danger.tp1R;
     const structS = keyLevels.s1 && keyLevels.s1.touches >= 3 ? keyLevels.s1.price : null;
     const tp1 =
-      structS && structS < entry - dist * 0.64 && structS > rawTp1
-        ? Math.min(entry - dist * 0.64, structS + atr14 * 0.10)
+      structS && structS < entry - dist * 0.80 && structS > rawTp1
+        ? Math.min(entry - dist * 0.80, structS + atr14 * 0.10)
         : rawTp1;
     const tp2 = entry - dist * danger.tp2R;
     const tp3 =
@@ -1240,7 +1538,7 @@ export function evaluateSetup(
         ? keyLevels.s1.price
         : keyLevels.s2 && keyLevels.s2.price < tp2
         ? keyLevels.s2.price
-        : entry - dist * 2.4;
+        : entry - dist * 2.6;
     return { entry, sl, tp1, tp2, tp3, dist, entryZone: `${fmtPrice(entry, symbol)}–${fmtPrice(Math.max(entry, e8), symbol)}` };
   };
 
@@ -1263,9 +1561,11 @@ export function evaluateSetup(
         tr.srBullBounce ||
         tr.srBreakoutBull ||
         tr.bullBreakRetest ||
+        fvgObDemand ||
         fvg.retestedBullFvg ||
         (ob.type === 'BULLISH' && ob.retested) ||
         breaker.type === 'BULLISH' ||
+        Boolean(st.liquiditySweep?.side === 'BUY' && st.liquiditySweep.sharpReversal) ||
         st.sweep?.type === 'BULLISH' ||
         (st.type === 'BULLISH' && tr.paBull) ||
         (tr.fastMomentumBull && trendMomentumReady)
@@ -1274,17 +1574,40 @@ export function evaluateSetup(
         tr.srBearReject ||
         tr.srBreakoutBear ||
         tr.bearBreakRetest ||
+        fvgObSupply ||
         fvg.retestedBearFvg ||
         (ob.type === 'BEARISH' && ob.retested) ||
         breaker.type === 'BEARISH' ||
+        Boolean(st.liquiditySweep?.side === 'SELL' && st.liquiditySweep.sharpReversal) ||
         st.sweep?.type === 'BEARISH' ||
         (st.type === 'BEARISH' && tr.paBear) ||
         (tr.fastMomentumBear && trendMomentumReady);
 
   const notChased = dom === 'BUY' ? tr.notChasedBull : tr.notChasedBear;
+  const climaxBlocked = (dom === 'BUY' && climaxChasingBull) || (dom === 'SELL' && climaxChasingBear);
   const overextendedBlocked =
-    (dom === 'BUY' && (hardOverextendedBull || (nearWallCautionBull && (score < 72 || netR1 < 0.65))) && !tr.srBreakoutBull && !(srRev.active && srRev.side === 'BUY')) ||
-    (dom === 'SELL' && (hardOverextendedBear || (nearWallCautionBear && (score < 72 || netR1 < 0.65))) && !tr.srBreakoutBear && !(srRev.active && srRev.side === 'SELL'));
+    (dom === 'BUY' &&
+      (hardOverextendedBull || climaxBlocked || (nearWallCautionBull && (score < 74 || netR1 < 0.72))) &&
+      !tr.srBreakoutBull &&
+      !(srRev.active && srRev.side === 'BUY')) ||
+    (dom === 'SELL' &&
+      (hardOverextendedBear || climaxBlocked || (nearWallCautionBear && (score < 74 || netR1 < 0.72))) &&
+      !tr.srBreakoutBear &&
+      !(srRev.active && srRev.side === 'SELL'));
+  // Prevent counter-EMA / counter-macro / counter-structure S/R REV falling-knife fakeouts
+  const weakCounterRev =
+    srRev.active &&
+    srRev.side === dom &&
+    ((dom === 'SELL' && e8 > e21 && (rsi14 === null || rsi14 < 61) && mtf.primaryBias !== 'BEARISH') ||
+      (dom === 'BUY' && e8 < e21 && (rsi14 === null || rsi14 > 39) && mtf.primaryBias !== 'BULLISH') ||
+      (dom === 'BUY' && mtf.macroBias === 'BEARISH' && st.type === 'BEARISH' && (regime.adx >= 24 || (rsi14 !== null && rsi14 > 30))) ||
+      (dom === 'SELL' && mtf.macroBias === 'BULLISH' && st.type === 'BULLISH' && (regime.adx >= 24 || (rsi14 !== null && rsi14 < 70))) ||
+      (dom === 'SELL' && st.type === 'BULLISH' && st.swingSequence === 'HH/HL' && (rsi14 === null || rsi14 < 65)) ||
+      (dom === 'BUY' && st.type === 'BEARISH' && st.swingSequence === 'LH/LL' && (rsi14 === null || rsi14 > 35)));
+  // Block counter-structure S/R bounce/reject mid-trend traps unless a real secondary ICT/Squeeze confirmation agrees
+  const weakCounterSR =
+    ((dom === 'BUY' && stratName === 'S/R BOUNCE' && st.type === 'BEARISH' && e8 < e21 && (rsi14 === null || rsi14 > 44)) ||
+      (dom === 'SELL' && stratName === 'S/R REJECT' && st.type === 'BULLISH' && e8 > e21 && (rsi14 === null || rsi14 < 56)));
   const exhaustionAlert =
     dom === 'BUY' && overextendedBull
       ? `Overextended Rally (RSI ${rsi14?.toFixed(0) ?? '—'} · ${mtf.primaryExhaustion !== 'NONE' ? mtf.primaryExhaustion : 'High Top-Reversal Risk'})`
@@ -1292,7 +1615,7 @@ export function evaluateSetup(
       ? `Overextended Drop (RSI ${rsi14?.toFixed(0) ?? '—'} · ${mtf.primaryExhaustion !== 'NONE' ? mtf.primaryExhaustion : 'High Bounce-Reversal Risk'})`
       : null;
 
-  // Room-to-S/R obstacle guard: only block when a MAJOR (>=3x or PDH/PDL/EQ) wall sits tightly right in front of entry (< 0.42*SL or < 0.45*ATR)
+  // Room-to-S/R obstacle guard: block only when a MAJOR (>=3x or PDH/PDL/EQ) wall sits tightly right in front of entry (< 0.38..0.52 * ATR)
   const isMajorWall = (touches: number, tags: Set<string> | string) => {
     const hasInst =
       typeof tags === 'string'
@@ -1300,7 +1623,7 @@ export function evaluateSetup(
         : tags.has('PDH') || tags.has('PDL') || tags.has('EQH') || tags.has('EQL');
     return touches >= 3 || (touches >= 2 && hasInst);
   };
-  const minClearRoom = Math.max(atr14 * 0.45, lv.dist * 0.40);
+  const minClearRoom = Math.min(atr14 * 0.52, Math.max(atr14 * 0.38, lv.dist * 0.30));
   const nearUpperWall = keyLevels.all.find(
     (c) =>
       isMajorWall(c.touches, c.tags) &&
@@ -1343,20 +1666,20 @@ export function evaluateSetup(
     (dom === 'BUY' && mtf.primaryBias === 'BEARISH' && mtf.macroBias !== 'BULLISH' && !brokePastHtfR1) ||
     (dom === 'SELL' && mtf.primaryBias === 'BULLISH' && mtf.macroBias !== 'BEARISH' && !brokePastHtfS1);
   const hasCounterHtfReversal =
-    (srRev.active && srRev.side === dom) ||
+    (srRev.active && srRev.side === dom && !weakCounterRev) ||
     st.kind === 'CHoCH' ||
     Boolean(st.sweep && st.sweep.type === (dom === 'BUY' ? 'BULLISH' : 'BEARISH'));
-  const blockedByHtf = htfOpposite && (!hasCounterHtfReversal || score < 62);
+  const blockedByHtf = htfOpposite && (!hasCounterHtfReversal || score < 66);
 
   const rules = [
-    { name: 'S/R + ICT Setup', pass: hasStrategyTrigger && !srObstacleMsg, detail: srObstacleMsg ? 'Near S/R Wall' : stratName },
+    { name: 'S/R + ICT Setup', pass: hasStrategyTrigger && !srObstacleMsg && !weakCounterRev && !weakCounterSR, detail: srObstacleMsg ? 'Near S/R Wall' : weakCounterRev || weakCounterSR ? 'Counter-Trend S/R' : stratName },
     { name: 'EMA 8/21 + MACD', pass: dom === 'BUY' ? e8 > e21 && macd.hist >= 0 : e8 < e21 && macd.hist <= 0, detail: emaGapAtr < 0.20 ? 'EMA Flat' : macd.hist >= 0 ? 'Bull Mom' : 'Bear Mom' },
     { name: 'No Sideways Chop', pass: !sidewayBlocked, detail: sidewayBlocked ? `Sideway (ADX ${regime.adx.toFixed(0)})` : sq.squeezeOn ? 'Squeeze ON' : regime.regime },
     { name: 'Anti-Top/Spike', pass: notChased && !overextendedBlocked, detail: !notChased ? 'Extreme Spike' : overextendedBlocked ? 'Overextended' : 'Clear' },
     { name: `MTF (${prof.htf}+)`, pass: !blockedByHtf && mtf.macroBias !== (dom === 'BUY' ? 'BEARISH' : 'BULLISH'), detail: mtf.label },
     { name: 'S/R Key Levels', pass: Boolean(keyLevels.s1 || keyLevels.r1), detail: srRev.active ? srRev.reason : keyLevels.s1 && keyLevels.r1 ? 'S1/R1 OK' : 'Partial' },
     { name: 'Danger Tier', pass: danger.pct < 65, detail: `${danger.pct}%` },
-    { name: 'Net R:R', pass: netR1 >= 0.56, detail: `${netR1.toFixed(2)}R` },
+    { name: 'Net R:R', pass: netR1 >= 0.65, detail: `${netR1.toFixed(2)}R` },
   ];
 
   // Hard WAIT on Sideways / Choppy Market so signals never fire in dead range
@@ -1382,6 +1705,7 @@ export function evaluateSetup(
       structure: st,
       ob,
       breaker,
+      deepAnalysis,
       riskCalc: rc,
       reversalInfo: srRev,
       reversalWarning: srRev.active || Boolean(exhaustionAlert),
@@ -1392,7 +1716,7 @@ export function evaluateSetup(
     });
   }
 
-  if (score >= 58 && hasStrategyTrigger && notChased && !overextendedBlocked && !srObstacleMsg && !blockedByHtf && netR1 >= 0.56) {
+  if (score >= 62 && hasStrategyTrigger && notChased && !overextendedBlocked && !weakCounterRev && !weakCounterSR && !srObstacleMsg && !blockedByHtf && netR1 >= 0.65) {
     const mode = `${stratName}${danger.tier !== 'CLEAN' ? ` (${Math.round(danger.riskScale * 100)}% RISK)` : ''}`;
     return mk({
       state: 'READY',
@@ -1431,6 +1755,7 @@ export function evaluateSetup(
       structure: st,
       ob,
       breaker,
+      deepAnalysis,
       reason: `READY ${dom} (${stratName} · ${score}%)`,
     });
   }
@@ -1489,6 +1814,7 @@ export function evaluateSetup(
     structure: st,
     ob,
     breaker,
+    deepAnalysis,
     reason: `${score >= 45 ? 'WATCH' : 'WAIT'}: ${reasonWait}`,
   });
 }

@@ -836,6 +836,23 @@ export default function App() {
         exhaustionAlert: sig.exhaustionAlert ?? null,
         topStrategy: sig.entryMode,
       },
+      deepContext: sig.deepAnalysis
+        ? {
+            ema50: sig.deepAnalysis.ema50,
+            ema200: sig.deepAnalysis.ema200,
+            emaStack: sig.deepAnalysis.emaStack,
+            vortex: sig.deepAnalysis.vortex,
+            rsi55: sig.deepAnalysis.rsi55,
+            rsiRegime: sig.deepAnalysis.rsiRegime,
+            chandelier: sig.deepAnalysis.chandelier,
+            ictChain: sig.deepAnalysis.ictChain,
+            bsl: sig.deepAnalysis.bsl,
+            ssl: sig.deepAnalysis.ssl,
+            swingSequence: sig.structure.swingSequence || null,
+            liquiditySweep: sig.structure.liquiditySweep ? sig.structure.liquiditySweep.label : null,
+            detailTags: sig.deepAnalysis.detailTags,
+          }
+        : null,
       recentCandles: bundle.closedBars.slice(-14).map((b) => ({
         t: b.openTime || new Date(b.timeMs).toISOString(),
         o: b.open,
@@ -2781,6 +2798,100 @@ export default function App() {
                   </strong>
                 </div>
               </div>
+
+              {/* Deep Confluence Strip (EMA 21/50/200, Vortex VI(14), RSI 14/55, Chandelier Exit, ICT Chain) */}
+              {currentSignal.deepAnalysis && (
+                <div className="mt-2.5 grid grid-cols-1 gap-2 font-mono text-[10px] sm:grid-cols-2 lg:grid-cols-4">
+                  <div className="rounded-xl border border-[#1e2535] bg-[#080a0f] p-2.5">
+                    <span className="block text-[9.5px] font-bold text-slate-400">EMA 21 / 50 / 200 STACK</span>
+                    <strong
+                      className={
+                        currentSignal.deepAnalysis.emaStack === 'BULL_STACK'
+                          ? 'text-emerald-400'
+                          : currentSignal.deepAnalysis.emaStack === 'BEAR_STACK'
+                          ? 'text-red-400'
+                          : 'text-amber-300'
+                      }
+                    >
+                      {currentSignal.deepAnalysis.emaStack === 'BULL_STACK'
+                        ? 'BULL (21 > 50 > 200)'
+                        : currentSignal.deepAnalysis.emaStack === 'BEAR_STACK'
+                        ? 'BEAR (21 < 50 < 200)'
+                        : currentSignal.deepAnalysis.emaStack}
+                    </strong>
+                    <div className="mt-0.5 text-[9.5px] text-slate-400">
+                      50: {currentSignal.deepAnalysis.ema50 !== null ? fmtPrice(currentSignal.deepAnalysis.ema50, activeSymbol) : '—'} · 200:{' '}
+                      {currentSignal.deepAnalysis.ema200 !== null ? fmtPrice(currentSignal.deepAnalysis.ema200, activeSymbol) : '—'}
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-[#1e2535] bg-[#080a0f] p-2.5">
+                    <span className="block text-[9.5px] font-bold text-slate-400">VORTEX VI(14) · RSI 14/55</span>
+                    <strong
+                      className={
+                        currentSignal.deepAnalysis.vortex?.trend === 'BULL'
+                          ? 'text-emerald-400'
+                          : currentSignal.deepAnalysis.vortex?.trend === 'BEAR'
+                          ? 'text-red-400'
+                          : 'text-slate-300'
+                      }
+                    >
+                      {currentSignal.deepAnalysis.vortex
+                        ? `VI+ ${currentSignal.deepAnalysis.vortex.viPlus.toFixed(2)} / VI- ${currentSignal.deepAnalysis.vortex.viMinus.toFixed(2)}${
+                            currentSignal.deepAnalysis.vortex.cross !== 'NONE'
+                              ? ` (${currentSignal.deepAnalysis.vortex.cross} X)`
+                              : ''
+                          }`
+                        : 'VI —'}
+                    </strong>
+                    <div className="mt-0.5 text-[9.5px] text-slate-400">
+                      RSI14 {currentSignal.rsi14 !== null ? currentSignal.rsi14.toFixed(1) : '—'} / RSI55{' '}
+                      {currentSignal.deepAnalysis.rsi55 !== null ? currentSignal.deepAnalysis.rsi55.toFixed(1) : '—'} (
+                      {currentSignal.deepAnalysis.rsiRegime})
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-[#1e2535] bg-[#080a0f] p-2.5">
+                    <span className="block text-[9.5px] font-bold text-slate-400">CHANDELIER EXIT (22, 2.5)</span>
+                    <strong
+                      className={
+                        currentSignal.deepAnalysis.chandelier?.side === 'BUY'
+                          ? 'text-emerald-400'
+                          : currentSignal.deepAnalysis.chandelier?.side === 'SELL'
+                          ? 'text-red-400'
+                          : 'text-slate-400'
+                      }
+                    >
+                      {currentSignal.deepAnalysis.chandelier
+                        ? `CE ${currentSignal.deepAnalysis.chandelier.side} · ${pxPrefix}${fmtPrice(
+                            currentSignal.deepAnalysis.chandelier.stop,
+                            activeSymbol
+                          )}`
+                        : 'CE —'}
+                    </strong>
+                    <div className="mt-0.5 text-[9.5px] text-slate-400">
+                      Swing: {currentSignal.structure.swingSequence || 'Scanning'}
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-[#1e2535] bg-[#080a0f] p-2.5">
+                    <span className="block text-[9.5px] font-bold text-slate-400">ICT CHAIN · BSL / SSL</span>
+                    <strong className="text-amber-300">
+                      {currentSignal.structure.liquiditySweep
+                        ? `⚡ ${currentSignal.structure.liquiditySweep.poolName} ${currentSignal.structure.liquiditySweep.side}`
+                        : currentSignal.deepAnalysis.ictChain === 'FVG_OB_DEMAND'
+                        ? 'FVG + DEMAND OB'
+                        : currentSignal.deepAnalysis.ictChain === 'FVG_OB_SUPPLY'
+                        ? 'FVG + SUPPLY OB'
+                        : 'MONITORING'}
+                    </strong>
+                    <div className="mt-0.5 text-[9.5px] text-slate-400">
+                      BSL: {currentSignal.deepAnalysis.bsl !== null ? fmtPrice(currentSignal.deepAnalysis.bsl, activeSymbol) : '—'} · SSL:{' '}
+                      {currentSignal.deepAnalysis.ssl !== null ? fmtPrice(currentSignal.deepAnalysis.ssl, activeSymbol) : '—'}
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Real Gemini AI Market Analyst */}

@@ -68,6 +68,21 @@ export interface AiAnalyzeRequestBody {
     exhaustionAlert?: string | null;
     topStrategy?: string;
   };
+  deepContext?: {
+    ema50?: number | null;
+    ema200?: number | null;
+    emaStack?: string;
+    vortex?: { viPlus: number; viMinus: number; trend: string; cross: string } | null;
+    rsi55?: number | null;
+    rsiRegime?: string;
+    chandelier?: { side: string; stop: number } | null;
+    ictChain?: string;
+    bsl?: number | null;
+    ssl?: number | null;
+    swingSequence?: string | null;
+    liquiditySweep?: string | null;
+    detailTags?: string[];
+  } | null;
   candleTime?: number;
 }
 
@@ -490,8 +505,8 @@ export async function analyzeMarketWithGemini(
 
   const coreAnalystRules =
     `Institutional Forex/Gold/Crypto Top-Down Multi-Timeframe (MTF) Strategy + S/R + ICT analyst. ` +
-    `1) Lead with the STRONGEST strategy across mtfContext (check mtf[*].strategy, mtf[*].exhaustion, mtf[*].confidence: M1->M5/M15, M5->M15/H1, M15->H1/H4/D1/W1) + ictContext.topStrategy + FVG/OB/Sweep. ` +
-    `2) PREDICT FUTURE REVERSAL: Check rsi14, ema21 stretch, upper/lower rejection wicks in ohlc14 vs EXACT lvl (R1/R2/S1/S2/PDH/PDL), and ictContext.exhaustionAlert. If BUY already rallied high into R1/R2 or RSI>=68 (overbought), warn in reversalAlert & summary that a reversal pullback is likely — NEVER chase BUY at the top. Never mistake q.mid for R1 or S1. ` +
+    `1) Lead with the STRONGEST strategy across mtfContext (check mtf[*].strategy, mtf[*].exhaustion, mtf[*].confidence: M1->M5/M15, M5->M15/H1, M15->H1/H4/D1/W1) + ictContext.topStrategy + deep (emaStack EMA 21/50/200, Vortex VI+/VI-, RSI14 vs RSI55, Chandelier Exit CE stop, HH/HL/LH/LL swingSequence, FVG+OB Demand/Supply mitigation, BSL/SSL Liquidity Sweep). ` +
+    `2) PREDICT FUTURE REVERSAL: Check rsi14 vs rsi55, ema21/50/200 stretch, upper/lower rejection wicks in ohlc14 vs EXACT lvl (R1/R2/S1/S2/PDH/PDL/BSL/SSL), liquiditySweep, and ictContext.exhaustionAlert. If BUY already rallied high into R1/R2/BSL or RSI>=68 (overbought), warn in reversalAlert & summary that a reversal pullback is likely — NEVER chase BUY at the top. Never mistake q.mid for R1 or S1. ` +
     `3) SYNC WITH LIVE CHART: When sig.state="READY", align bias & entryPlan with sig.type, sig.entry, sig.sl, sig.tp1, sig.tp2 unless reversal risk is imminent. When sidewayBlocked=true or sig.state="WAIT", use bias="WAIT" with conditional > R1 / < S1 triggers. ` +
     `4) STRICT GEOMETRY: BUY must have SL < Entry < TP1/TP2; SELL must have SL > Entry > TP1/TP2. ${langInstruction}`;
 
@@ -503,6 +518,7 @@ export async function analyzeMarketWithGemini(
     sig: body.quantSignal,
     mtf: body.mtfContext || [],
     ict: body.ictContext || null,
+    deep: body.deepContext || null,
     ohlc14: candles,
   };
   const snapshotMessage = `Snapshot ${symbol} ${tf}:\n${JSON.stringify(promptPayload)}`;
@@ -718,8 +734,8 @@ export async function analyzeMarketWithGemini(
             {
               role: 'system',
               content:
-                `Institutional Top-Down MTF Strategy + S/R + ICT analyst. Use mtfContext[*].strategy/exhaustion, ictContext.topStrategy/exhaustionAlert & exact lvl (R1/R2/S1/S2). ` +
-                `Never confuse q.mid for R1/S1. Warn in reversalAlert if BUY rallied high into R1/RSI>=68. If sidewayBlocked=true or sig.state="WAIT", use bias="WAIT". ` +
+                `Institutional Top-Down MTF Strategy + S/R + ICT analyst. Use mtfContext[*].strategy/exhaustion, deep (emaStack EMA 21/50/200, Vortex VI+/VI-, RSI14/55, Chandelier Exit, HH/HL/LH/LL swingSequence, FVG+OB Demand/Supply, BSL/SSL Sweep), and exact lvl (R1/R2/S1/S2). ` +
+                `Never confuse q.mid for R1/S1. Warn in reversalAlert if BUY rallied high into R1/BSL or RSI>=68. If sidewayBlocked=true or sig.state="WAIT", use bias="WAIT". ` +
                 `STRICT GEOMETRY: BUY must have SL < Entry < TP1; SELL must have SL > Entry > TP1. ` +
                 `Return ONLY a valid JSON object with keys: bias ("BUY"|"SELL"|"WAIT"), confidence (integer 0..100), setupType, srVerdict, reversalAlert, entryPlan, riskNote, summary. Crisp English under 18 words per field.`,
             },
