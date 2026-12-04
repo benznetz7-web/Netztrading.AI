@@ -11,6 +11,7 @@ import {
   triggerBackgroundScan,
 } from './src/server/backgroundScannerCore.ts';
 import { proxyBiquoteGet } from './src/server/biquoteProxyCore.ts';
+import { getEconomicNewsForSymbol } from './src/server/economicCalendarCore.ts';
 import { fetchFallbackCandles, fetchFallbackQuotes } from './src/server/marketFallbackCore.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -104,6 +105,17 @@ async function startServer() {
       res.json(getBackgroundSignalLog());
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Background scan failed' });
+    }
+  });
+
+  app.get('/api/news/calendar', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    try {
+      const symbol = String(Array.isArray(req.query?.symbol) ? req.query.symbol[0] : req.query?.symbol || 'XAUUSD');
+      const summary = await getEconomicNewsForSymbol(symbol);
+      res.json({ ok: true, ...summary });
+    } catch (err: any) {
+      res.status(502).json({ ok: false, error: err?.message || 'Economic calendar unavailable' });
     }
   });
 

@@ -238,6 +238,32 @@ export interface SRReversalInfo {
   reason: string;
 }
 
+export interface EconomicNewsEvent {
+  title: string;
+  shortTag?: string;
+  country: string;
+  dateIso: string;
+  timeMs: number;
+  timeUtc: string;
+  timeIct: string;
+  impact: 'High' | 'Medium' | 'Low';
+  forecast: string;
+  previous: string;
+  minutesUntil: number;
+  countdownLabel: string;
+  goldUsdSensitive: boolean;
+}
+
+export interface EconomicNewsSummary {
+  symbol: string;
+  fetchedAt: string;
+  source: string;
+  imminentHighNews: boolean;
+  imminentWarning: string | null;
+  nextHighEvent: EconomicNewsEvent | null;
+  events: EconomicNewsEvent[];
+}
+
 export interface AiAnalysisResult {
   symbol: string;
   tf: TimeframeKey;

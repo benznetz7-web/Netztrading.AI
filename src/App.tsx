@@ -57,6 +57,7 @@ import type {
   CandleBundle,
   ChartLayers,
   ContractMode,
+  EconomicNewsSummary,
   HistoryEntry,
   HistoryOutcome,
   LangCode,
@@ -249,6 +250,7 @@ export default function App() {
   const aiQuotaBackoffUntilRef = useRef<number>(0);
   const aiAutoRetriedKeyRef = useRef<string>('');
   const [serverLastScanAt, setServerLastScanAt] = useState<string | null>(null);
+  const [newsSummary, setNewsSummary] = useState<EconomicNewsSummary | null>(null);
   const backfilledKeyRef = useRef<Set<string>>(new Set());
   const aiAutoRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const aiDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1794,6 +1796,33 @@ export default function App() {
     return () => clearInterval(id);
   }, [syncServerSignalLog]);
 
+  // Fetch live USD / Gold / NFP economic news calendar on symbol switch and every 5m
+  const fetchNewsForSymbol = useCallback(async (sym: string) => {
+    try {
+      const res = await fetch(`/api/news/calendar?symbol=${encodeURIComponent(sym)}`, {
+        cache: 'no-store',
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) return;
+      const ct = res.headers.get('content-type') || '';
+      if (!ct.includes('application/json')) return;
+      const data = await res.json();
+      if (data?.ok) {
+        setNewsSummary(data as EconomicNewsSummary);
+      }
+    } catch {
+      // keep previous cached news
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchNewsForSymbol(activeSymbol);
+    const id = setInterval(() => {
+      void fetchNewsForSymbol(stateRef.current.activeSymbol);
+    }, 300000);
+    return () => clearInterval(id);
+  }, [activeSymbol, fetchNewsForSymbol]);
+
   useEffect(() => {
     return () => {
       candleRetryTimersRef.current.forEach(clearTimeout);
@@ -3055,6 +3084,7 @@ export default function App() {
               symbol={activeSymbol}
               tf={currentTF}
               mtfBreakdown={currentSignal.mtfBreakdown}
+              news={newsSummary}
               result={aiAnalysis}
               loading={aiLoading}
               error={aiError}

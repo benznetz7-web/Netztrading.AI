@@ -1,12 +1,13 @@
 import React from 'react';
-import { AlertTriangle, RotateCw, Sparkles } from 'lucide-react';
-import type { AiAnalysisResult, LangCode, MtfSnapshot } from '../types/trading';
+import { AlertTriangle, Calendar, RotateCw, Sparkles } from 'lucide-react';
+import type { AiAnalysisResult, EconomicNewsSummary, LangCode, MtfSnapshot } from '../types/trading';
 
 interface AiAnalystCardProps {
   lang: LangCode;
   symbol: string;
   tf: string;
   mtfBreakdown?: MtfSnapshot[];
+  news?: EconomicNewsSummary | null;
   result: AiAnalysisResult | null;
   loading: boolean;
   error: string | null;
@@ -20,6 +21,7 @@ export const AiAnalystCard: React.FC<AiAnalystCardProps> = ({
   symbol,
   tf,
   mtfBreakdown,
+  news,
   result,
   loading,
   error,
@@ -99,6 +101,49 @@ export const AiAnalystCard: React.FC<AiAnalystCardProps> = ({
               </span>
             );
           })}
+        </div>
+      )}
+
+      {news && news.events.length > 0 && (
+        <div
+          className={`mt-2.5 rounded-xl border px-3 py-2 font-mono text-[10px] ${
+            news.imminentHighNews
+              ? 'border-red-500/50 bg-red-950/25'
+              : 'border-[#1e2535] bg-[#080a0f]'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <span className="inline-flex items-center gap-1.5 font-bold text-amber-300">
+              <Calendar className="h-3 w-3 shrink-0" />
+              {isKh ? 'កាលវិភាគព័ត៌មាន USD / Gold (NFP):' : 'USD / Gold News Schedule:'}
+            </span>
+            {news.imminentWarning && (
+              <span
+                className={`rounded-md px-1.5 py-0.5 text-[9.5px] font-extrabold ${
+                  news.imminentHighNews
+                    ? 'bg-red-500/20 text-red-300'
+                    : 'bg-amber-500/15 text-amber-300'
+                }`}
+              >
+                {news.imminentWarning}
+              </span>
+            )}
+          </div>
+          <div className="mt-1.5 flex flex-wrap gap-1.5">
+            {news.events.slice(0, 4).map((ev, i) => {
+              const isHigh = ev.impact === 'High';
+              const tagCls = isHigh
+                ? 'border-red-500/40 bg-red-500/10 text-red-200'
+                : 'border-amber-500/30 bg-amber-500/10 text-amber-200';
+              return (
+                <span key={`${ev.country}-${ev.title}-${i}`} className={`rounded-md border px-2 py-0.5 ${tagCls}`}>
+                  <strong>{ev.country}</strong> {ev.shortTag ? `[${ev.shortTag}] ` : ''}
+                  {ev.title} · <span className="text-white">{ev.timeIct}</span> ({ev.countdownLabel})
+                  {ev.forecast ? ` · Fcst ${ev.forecast}` : ''}
+                </span>
+              );
+            })}
+          </div>
         </div>
       )}
 
