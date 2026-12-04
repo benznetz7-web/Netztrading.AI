@@ -5,6 +5,11 @@ import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { analyzeMarketWithGemini, resolveGeminiApiKey } from './src/server/aiAnalyzeCore.ts';
+import {
+  getBackgroundSignalLog,
+  startBackgroundScanner,
+  triggerBackgroundScan,
+} from './src/server/backgroundScannerCore.ts';
 import { proxyBiquoteGet } from './src/server/biquoteProxyCore.ts';
 import { fetchFallbackCandles, fetchFallbackQuotes } from './src/server/marketFallbackCore.ts';
 
@@ -85,6 +90,23 @@ async function startServer() {
     }
   });
 
+  app.get('/api/signals/log', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    res.json(getBackgroundSignalLog());
+  });
+
+  app.post('/api/signals/scan', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    try {
+      const sym = typeof req.body?.symbol === 'string' ? req.body.symbol.toUpperCase().trim() : undefined;
+      const tf = typeof req.body?.tf === 'string' ? (req.body.tf.toUpperCase().trim() as any) : undefined;
+      await triggerBackgroundScan(sym, tf);
+      res.json(getBackgroundSignalLog());
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Background scan failed' });
+    }
+  });
+
   app.all('/api/*', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store, max-age=0');
     res.status(404).json({ error: 'API endpoint not found' });
@@ -110,6 +132,7 @@ async function startServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`NETHAGA server running on http://0.0.0.0:${PORT}`);
+    startBackgroundScanner();
   });
 }
 

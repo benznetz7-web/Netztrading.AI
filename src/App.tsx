@@ -44,6 +44,7 @@ import {
 import { fmtPrice } from './engine/indicators';
 import { executeFullQaSuite, type QaLogEntry } from './engine/qaSuite';
 import {
+  backfillRecentSignalsForSymbol,
   evaluateSetup,
   getSymbolSpec,
   runWalkForwardForTimeframe,
@@ -247,6 +248,8 @@ export default function App() {
   const aiInFlightKeyRef = useRef<string | null>(null);
   const aiQuotaBackoffUntilRef = useRef<number>(0);
   const aiAutoRetriedKeyRef = useRef<string>('');
+  const [serverLastScanAt, setServerLastScanAt] = useState<string | null>(null);
+  const backfilledKeyRef = useRef<Set<string>>(new Set());
   const aiAutoRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const aiDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastAiDispatchRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
@@ -359,6 +362,53 @@ export default function App() {
     },
     []
   );
+
+  const mergeIncomingHistoryEntries = useCallback((incoming: HistoryEntry[]) => {
+    if (!incoming || !incoming.length) return;
+    let clearedBefore = 0;
+    try {
+      clearedBefore = Number(localStorage.getItem('nethaga_history_cleared_at_v1') || '0') || 0;
+    } catch {
+      clearedBefore = 0;
+    }
+    const prio: Record<string, number> = { OPEN: 1, TP1: 2, TP2: 3, BE: 4, SL: 5, TP3: 6, CLOSED: 5 };
+    const keyOf = (it: HistoryEntry) =>
+      it.id || `${it.asset}:${it.tf}:${it.candleTime || `${it.date}:${it.time}:${it.type}`}`;
+
+    setSignalHistoryLog((prev) => {
+      const map = new Map<string, HistoryEntry>();
+      for (const item of prev) {
+        map.set(keyOf(item), item);
+      }
+      let changed = false;
+      for (const raw of incoming) {
+        if (clearedBefore > 0 && raw.candleTime && raw.candleTime <= clearedBefore) continue;
+        const k = keyOf(raw);
+        const existing = map.get(k);
+        if (!existing) {
+          map.set(k, raw);
+          changed = true;
+        } else {
+          const prevP = prio[existing.outcome || 'OPEN'] || 0;
+          const nextP = prio[raw.outcome || 'OPEN'] || 0;
+          if (nextP > prevP || (!existing.candleTime && raw.candleTime)) {
+            map.set(k, { ...existing, ...raw, candleTime: raw.candleTime ?? existing.candleTime });
+            changed = true;
+          }
+        }
+      }
+      if (!changed) return prev;
+      const next = Array.from(map.values())
+        .sort((a, b) => (b.candleTime || 0) - (a.candleTime || 0))
+        .slice(0, 80);
+      try {
+        localStorage.setItem(STORAGE_KEYS.history, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
 
   const closeActiveLock = useCallback(
     (key: string, reason: string, isLoss: boolean, exitPrice?: number) => {
@@ -592,6 +642,37 @@ export default function App() {
         }
       }
 
+      if (!activeLock && isBarCloseOrLoad && !backfilledKeyRef.current.has(lockKey) && ltf.closedBars.length >= 40) {
+        backfilledKeyRef.current.add(lockKey);
+        const bf = backfillRecentSignalsForSymbol(sym, tf, ltf.closedBars, htfBars, d1Bars, h1Bars, {
+          provider: prov,
+          riskConfig: rCfg,
+          brokerSpecsOverride: brokerSpecsOverrideRef.current,
+          liveQuote,
+          mtfBars,
+          lookbackBars: 28,
+        });
+        if (bf.historyEntries.length > 0) {
+          mergeIncomingHistoryEntries(bf.historyEntries);
+        }
+        if (
+          bf.activeLock &&
+          dismissedBarRef.current[lockKey] !== bf.activeLock.candleTime
+        ) {
+          const bfElapsed = Math.floor((fresh.candleTime - bf.activeLock.candleTime) / Math.max(60000, prof.seconds * 1000));
+          const bfStalled = Boolean(fresh.sidewayBlocked && bfElapsed >= 2);
+          const bfFlipped =
+            !bf.activeLock.tp1Hit &&
+            ((bf.activeLock.type === 'BUY' && fresh.structure.type === 'BEARISH') ||
+              (bf.activeLock.type === 'SELL' && fresh.structure.type === 'BULLISH'));
+          if (!bfStalled && !bfFlipped) {
+            activeLock = bf.activeLock;
+            activeLocksRef.current[lockKey] = activeLock;
+            saveLocks();
+          }
+        }
+      }
+
       const wasDismissed = dismissedBarRef.current[lockKey] === fresh.candleTime;
       if (!activeLock && fresh.state === 'READY' && !wasDismissed && fresh.entry !== null && fresh.tp1 !== null && fresh.tp2 !== null && fresh.tp3 !== null && fresh.sl !== null) {
         activeLock = {
@@ -624,8 +705,9 @@ export default function App() {
           lastSignalBarKeyRef.current = bk;
           const entryRow: HistoryEntry = {
             id: activeLock.id,
+            candleTime: fresh.candleTime,
             time: fresh.time,
-            date: new Date(fresh.candleTime).toLocaleDateString(),
+            date: new Date(fresh.candleTime).toISOString().slice(0, 10),
             asset: sym,
             desk: SYMBOL_SPECS[sym].desk,
             tf: prof.label,
@@ -726,7 +808,69 @@ export default function App() {
       }
       return finalSig;
     },
-    [closeActiveLock, saveLocks, showToast]
+    [closeActiveLock, mergeIncomingHistoryEntries, saveLocks, showToast]
+  );
+
+  const syncServerSignalLog = useCallback(
+    async (triggerScanNow = false) => {
+      try {
+        const res = triggerScanNow
+          ? await fetch('/api/signals/scan', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+              body: JSON.stringify({
+                symbol: stateRef.current.activeSymbol,
+                tf: stateRef.current.currentTF,
+              }),
+            })
+          : await fetch('/api/signals/log', { cache: 'no-store', headers: { Accept: 'application/json' } });
+
+        if (!res.ok) return;
+        const ct = res.headers.get('content-type') || '';
+        if (!ct.includes('application/json')) return;
+        const data = await res.json();
+        if (!data?.ok) return;
+
+        if (typeof data.lastScanAt === 'string') {
+          setServerLastScanAt(data.lastScanAt);
+        }
+        if (Array.isArray(data.history) && data.history.length > 0) {
+          mergeIncomingHistoryEntries(data.history as HistoryEntry[]);
+        }
+        if (data.locks && typeof data.locks === 'object') {
+          let lockMerged = false;
+          for (const [k, srvLock] of Object.entries(data.locks as Record<string, ActiveLock>)) {
+            if (!srvLock || typeof srvLock.candleTime !== 'number') continue;
+            if (dismissedBarRef.current[k] === srvLock.candleTime) continue;
+            const cur = activeLocksRef.current[k];
+            if (!cur || srvLock.candleTime > cur.candleTime) {
+              activeLocksRef.current[k] = srvLock;
+              lockMerged = true;
+            }
+          }
+          if (lockMerged) {
+            saveLocks();
+            const curKey = getLockKey();
+            if (data.locks[curKey] && !stateRef.current.currentSignal.locked) {
+              const sym = stateRef.current.activeSymbol;
+              const tf = stateRef.current.currentTF;
+              const prov = stateRef.current.provider;
+              const ltf = candlesCacheRef.current[`${prov}:${sym}:${tf}`];
+              if (ltf && ltf.closedBars.length >= 25) {
+                const prof = TF_PROFILES[tf];
+                const htf = candlesCacheRef.current[`${prov}:${sym}:${prof.htf}`]?.closedBars || null;
+                const d1 = candlesCacheRef.current[`${prov}:${sym}:D1`]?.closedBars || null;
+                const h1 = candlesCacheRef.current[`${prov}:${sym}:H1`]?.closedBars || null;
+                applyEvaluationToUI(sym, tf, ltf, htf, d1, h1, false, 1, false);
+              }
+            }
+          }
+        }
+      } catch {
+        // silent fallback if offline
+      }
+    },
+    [applyEvaluationToUI, getLockKey, mergeIncomingHistoryEntries, saveLocks]
   );
 
   const runAiAnalysis = useCallback(async (force = false, sigOverride?: SignalOutput) => {
@@ -1628,6 +1772,7 @@ export default function App() {
           connectBiquoteSignalR();
         }
         analyzeActiveMarket(true, true);
+        void syncServerSignalLog(false);
       } else {
         checkExnessBridge(true);
       }
@@ -1638,7 +1783,16 @@ export default function App() {
       document.removeEventListener('visibilitychange', handleWake);
       window.removeEventListener('pageshow', handleWake);
     };
-  }, [analyzeActiveMarket, checkExnessBridge, connectBackupCryptoWs, connectBiquoteSignalR, disconnectBackupCryptoWs]);
+  }, [analyzeActiveMarket, checkExnessBridge, connectBackupCryptoWs, connectBiquoteSignalR, disconnectBackupCryptoWs, syncServerSignalLog]);
+
+  // Sync 24/7 server background scanner log on startup and every 45s
+  useEffect(() => {
+    void syncServerSignalLog(false);
+    const id = setInterval(() => {
+      void syncServerSignalLog(false);
+    }, 45000);
+    return () => clearInterval(id);
+  }, [syncServerSignalLog]);
 
   useEffect(() => {
     return () => {
@@ -1693,6 +1847,7 @@ export default function App() {
           setStatusLevel('ok');
         }
         await analyzeActiveMarket(true, true);
+        void syncServerSignalLog(true);
         showToast(mode === 'BACKUP' ? 'Refreshed (Backup Feed)' : 'Refreshed');
       } else {
         await checkExnessBridge(true);
@@ -3024,6 +3179,15 @@ export default function App() {
                           <span className="text-red-400">{slCount} SL</span>
                         </span>
                       )}
+                      <span
+                        className="rounded-md border border-indigo-500/35 bg-indigo-500/10 px-2 py-0.5 font-mono text-[9.5px] font-bold text-indigo-300"
+                        title={serverLastScanAt ? `Last 24/7 server scan: ${serverLastScanAt}` : '24/7 Background Scanner + Offline Backfill'}
+                      >
+                        24/7 AUTO
+                        {serverLastScanAt
+                          ? ` · ${new Date(serverLastScanAt).toLocaleTimeString('en-US', { hour12: false, timeZone: 'UTC' }).slice(0, 5)}`
+                          : ''}
+                      </span>
                     </div>
                     <div className="flex items-center gap-1.5">
                       <select
@@ -3042,6 +3206,11 @@ export default function App() {
                             onClick={() => {
                               setSignalHistoryLog([]);
                               localStorage.removeItem(STORAGE_KEYS.history);
+                              try {
+                                localStorage.setItem('nethaga_history_cleared_at_v1', String(Date.now()));
+                              } catch {
+                                // ignore
+                              }
                               setConfirmClearHistory(false);
                               showToast('History cleared');
                             }}

@@ -6,3 +6,4 @@ coverage/
 *.log
 .env*
 !.env.example
+.nethaga-signal-store.json*

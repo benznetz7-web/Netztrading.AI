@@ -1,5 +1,6 @@
 import { SYMBOL_SPECS, TF_PROFILES } from '../constants/markets';
 import type {
+  ActiveLock,
   BlockZone,
   CandleBar,
   ComputedSymbolSpec,
@@ -7,6 +8,8 @@ import type {
   DeepConfluenceInfo,
   FVGAnalysis,
   FVGZone,
+  HistoryEntry,
+  HistoryOutcome,
   KeyLevelPoint,
   KeyLevels,
   LiquiditySweepInfo,
@@ -1959,3 +1962,314 @@ export function runWalkForwardForTimeframe(
   wfCache[ck] = res;
   return res;
 }
+
+export function backfillRecentSignalsForSymbol(
+  sym: string,
+  tf: TimeframeKey,
+  closedBars: CandleBar[],
+  htfBars: CandleBar[] | null,
+  d1Bars: CandleBar[] | null,
+  h1Bars: CandleBar[] | null,
+  ctx: {
+    provider: ProviderType;
+    riskConfig: RiskConfig;
+    brokerSpecsOverride: BrokerSpecOverrideMap;
+    liveQuote: QuoteData | null;
+    mtfBars?: Partial<Record<TimeframeKey, CandleBar[] | null>>;
+    lookbackBars?: number;
+  }
+): {
+  historyEntries: HistoryEntry[];
+  activeLock: ActiveLock | null;
+} {
+  if (!closedBars || closedBars.length < 40) {
+    return { historyEntries: [], activeLock: null };
+  }
+
+  const prof = TF_PROFILES[tf] || TF_PROFILES.M15;
+  const spec = getSymbolSpec(
+    sym,
+    ctx.provider,
+    closedBars[closedBars.length - 1].close,
+    ctx.riskConfig,
+    ctx.brokerSpecsOverride,
+    ctx.liveQuote?.mid
+  );
+  const tfMs = prof.seconds * 1000;
+  const htfMs = (TF_PROFILES[prof.htf]?.seconds || 3600) * 1000;
+  const d1Ms = 86400 * 1000;
+  const h1Ms = 3600 * 1000;
+  const simSp = ctx.liveQuote?.spread || spec.pipSize * 1.5;
+
+  const lookback = Math.max(12, Math.min(48, ctx.lookbackBars ?? 32));
+  const startI = Math.max(30, closedBars.length - lookback);
+  const historyEntries: HistoryEntry[] = [];
+  let activeLock: ActiveLock | null = null;
+  let cooldownUntil = -1;
+
+  for (let i = startI; i < closedBars.length; i++) {
+    if (i <= cooldownUntil) continue;
+
+    const barNow = closedBars[i];
+    const decMs = barNow.timeMs + tfMs;
+    const sLtf = closedBars.slice(Math.max(0, i - 110), i + 1);
+    const sHtf = htfBars ? htfBars.filter((h) => h.timeMs + htfMs <= decMs).slice(-90) : null;
+    const sD1 = d1Bars ? d1Bars.filter((d) => d.timeMs + d1Ms <= decMs).slice(-40) : null;
+    const sH1 = h1Bars ? h1Bars.filter((h) => h.timeMs + h1Ms <= decMs).slice(-80) : null;
+
+    let sMtfBars: Partial<Record<TimeframeKey, CandleBar[] | null>> | undefined;
+    if (ctx.mtfBars) {
+      sMtfBars = {};
+      for (const mtfKey of prof.mtfChain) {
+        const arr = ctx.mtfBars[mtfKey];
+        if (!arr || !arr.length) continue;
+        const mtfSec = TF_PROFILES[mtfKey]?.seconds || 3600;
+        sMtfBars[mtfKey] = arr.filter((b) => b.timeMs + mtfSec * 1000 <= decMs).slice(-90);
+      }
+    }
+
+    const refMid = i + 1 < closedBars.length ? closedBars[i + 1].open : ctx.liveQuote?.mid || barNow.close;
+    const stp = evaluateSetup(sym, tf, sLtf, null, sHtf, sD1, sH1, {
+      provider: ctx.provider,
+      riskConfig: ctx.riskConfig,
+      brokerSpecsOverride: ctx.brokerSpecsOverride,
+      liveQuote: ctx.liveQuote,
+      freshness: { available: true, fresh: true, status: 'LIVE', label: 'BACKFILL' },
+      historicalMode: true,
+      simQuote: { bid: refMid - simSp * 0.5, ask: refMid + simSp * 0.5, mid: refMid, spread: simSp },
+      mtfBars: sMtfBars,
+    });
+
+    if (
+      stp.state !== 'READY' ||
+      (stp.type !== 'BUY' && stp.type !== 'SELL') ||
+      stp.entry === null ||
+      stp.tp1 === null ||
+      stp.tp2 === null ||
+      stp.tp3 === null ||
+      stp.sl === null
+    ) {
+      continue;
+    }
+
+    let tp1Hit = false;
+    let tp2Hit = false;
+    let curSl = stp.sl;
+    let outcome: HistoryOutcome = 'OPEN';
+    let outcomeText = `${stp.type} ACTIVE (TRACKING)`;
+    let exitPrice: number | undefined;
+    let closedAtBar = -1;
+
+    for (let k = i + 1; k < closedBars.length; k++) {
+      const b = closedBars[k];
+      const barsElapsed = k - i;
+
+      if (stp.type === 'BUY') {
+        if (!tp1Hit && b.low <= curSl) {
+          outcome = 'SL';
+          outcomeText = 'BUY HIT SL';
+          exitPrice = curSl;
+          closedAtBar = k;
+          break;
+        }
+        if (!tp1Hit && b.high >= stp.tp1) {
+          tp1Hit = true;
+          curSl = stp.entry;
+          outcome = 'TP1';
+          outcomeText = 'BUY HIT TP1';
+          exitPrice = stp.tp1;
+        }
+        if (tp1Hit && !tp2Hit && b.high >= stp.tp2) {
+          tp2Hit = true;
+          outcome = 'TP2';
+          outcomeText = 'BUY HIT TP2';
+          exitPrice = stp.tp2;
+        }
+        if (tp1Hit && b.high >= stp.tp3) {
+          outcome = 'TP3';
+          outcomeText = 'BUY HIT TP3';
+          exitPrice = stp.tp3;
+          closedAtBar = k;
+          break;
+        }
+        if (tp1Hit && b.low <= curSl) {
+          outcome = 'BE';
+          outcomeText = 'BUY HIT TP1 · BE';
+          exitPrice = curSl;
+          closedAtBar = k;
+          break;
+        }
+      } else {
+        if (!tp1Hit && b.high >= curSl) {
+          outcome = 'SL';
+          outcomeText = 'SELL HIT SL';
+          exitPrice = curSl;
+          closedAtBar = k;
+          break;
+        }
+        if (!tp1Hit && b.low <= stp.tp1) {
+          tp1Hit = true;
+          curSl = stp.entry;
+          outcome = 'TP1';
+          outcomeText = 'SELL HIT TP1';
+          exitPrice = stp.tp1;
+        }
+        if (tp1Hit && !tp2Hit && b.low <= stp.tp2) {
+          tp2Hit = true;
+          outcome = 'TP2';
+          outcomeText = 'SELL HIT TP2';
+          exitPrice = stp.tp2;
+        }
+        if (tp1Hit && b.low <= stp.tp3) {
+          outcome = 'TP3';
+          outcomeText = 'SELL HIT TP3';
+          exitPrice = stp.tp3;
+          closedAtBar = k;
+          break;
+        }
+        if (tp1Hit && b.high >= curSl) {
+          outcome = 'BE';
+          outcomeText = 'SELL HIT TP1 · BE';
+          exitPrice = curSl;
+          closedAtBar = k;
+          break;
+        }
+      }
+
+      if (!tp1Hit && barsElapsed >= 16) {
+        outcome = 'CLOSED';
+        outcomeText = `${stp.type} DROPPED (SETUP EXPIRED)`;
+        exitPrice = b.close;
+        closedAtBar = k;
+        break;
+      }
+    }
+
+    // Also evaluate against live quote if trade is still active (no hard close on closed bars yet)
+    if (closedAtBar < 0 && ctx.liveQuote) {
+      const px = stp.type === 'BUY' ? ctx.liveQuote.bid : ctx.liveQuote.ask;
+      if (stp.type === 'BUY') {
+        if (!tp1Hit && px <= curSl) {
+          outcome = 'SL';
+          outcomeText = 'BUY HIT SL';
+          exitPrice = px;
+          closedAtBar = closedBars.length - 1;
+        } else {
+          if (!tp1Hit && px >= stp.tp1) {
+            tp1Hit = true;
+            curSl = stp.entry;
+            outcome = 'TP1';
+            outcomeText = 'BUY HIT TP1';
+            exitPrice = px;
+          }
+          if (tp1Hit && !tp2Hit && px >= stp.tp2) {
+            tp2Hit = true;
+            outcome = 'TP2';
+            outcomeText = 'BUY HIT TP2';
+            exitPrice = px;
+          }
+          if (tp1Hit && px >= stp.tp3) {
+            outcome = 'TP3';
+            outcomeText = 'BUY HIT TP3';
+            exitPrice = px;
+            closedAtBar = closedBars.length - 1;
+          } else if (tp1Hit && px <= curSl) {
+            outcome = 'BE';
+            outcomeText = 'BUY HIT TP1 · BE';
+            exitPrice = px;
+            closedAtBar = closedBars.length - 1;
+          }
+        }
+      } else {
+        if (!tp1Hit && px >= curSl) {
+          outcome = 'SL';
+          outcomeText = 'SELL HIT SL';
+          exitPrice = px;
+          closedAtBar = closedBars.length - 1;
+        } else {
+          if (!tp1Hit && px <= stp.tp1) {
+            tp1Hit = true;
+            curSl = stp.entry;
+            outcome = 'TP1';
+            outcomeText = 'SELL HIT TP1';
+            exitPrice = px;
+          }
+          if (tp1Hit && !tp2Hit && px <= stp.tp2) {
+            tp2Hit = true;
+            outcome = 'TP2';
+            outcomeText = 'SELL HIT TP2';
+            exitPrice = px;
+          }
+          if (tp1Hit && px <= stp.tp3) {
+            outcome = 'TP3';
+            outcomeText = 'SELL HIT TP3';
+            exitPrice = px;
+            closedAtBar = closedBars.length - 1;
+          } else if (tp1Hit && px >= curSl) {
+            outcome = 'BE';
+            outcomeText = 'SELL HIT TP1 · BE';
+            exitPrice = px;
+            closedAtBar = closedBars.length - 1;
+          }
+        }
+      }
+    }
+
+    const id = `${sym}:${tf}:${barNow.timeMs}`;
+    const timeStr = new Date(barNow.timeMs).toLocaleTimeString('en-US', { hour12: false, timeZone: 'UTC' });
+    const dateStr = new Date(barNow.timeMs).toISOString().slice(0, 10);
+
+    historyEntries.push({
+      id,
+      candleTime: barNow.timeMs,
+      time: timeStr,
+      date: dateStr,
+      asset: sym,
+      desk: SYMBOL_SPECS[sym]?.desk || 'FOREX',
+      tf: prof.label,
+      source: ctx.provider,
+      type: stp.type,
+      entry: fmtPrice(stp.entry, sym),
+      tp1: fmtPrice(stp.tp1, sym),
+      sl: fmtPrice(stp.sl, sym),
+      status: outcome === 'OPEN' ? `${stp.entryMode} · ${stp.setupScore}%` : outcomeText,
+      outcome,
+      outcomeText,
+      exitPrice: Number.isFinite(exitPrice) ? fmtPrice(exitPrice!, sym) : undefined,
+    });
+
+    if (closedAtBar < 0) {
+      activeLock = {
+        id,
+        asset: sym,
+        tf: prof.label,
+        provider: ctx.provider,
+        type: stp.type,
+        entryMode: stp.entryMode,
+        entry: stp.entry,
+        entryZone: stp.entryZone,
+        tp1: stp.tp1,
+        tp2: stp.tp2,
+        tp3: stp.tp3,
+        sl: curSl,
+        grossRR: stp.grossRR,
+        netRR: stp.netRR,
+        rrText: stp.rrText,
+        riskCalc: stp.riskCalc,
+        candleTime: barNow.timeMs,
+        time: timeStr,
+        tp1Hit,
+        tp2Hit,
+      };
+      cooldownUntil = closedBars.length;
+    } else {
+      cooldownUntil = closedAtBar + prof.cooldownBars;
+    }
+  }
+
+  return {
+    historyEntries: historyEntries.reverse(),
+    activeLock,
+  };
+}
+

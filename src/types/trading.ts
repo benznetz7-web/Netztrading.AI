@@ -366,6 +366,7 @@ export type HistoryOutcome = 'OPEN' | 'TP1' | 'TP2' | 'TP3' | 'SL' | 'BE' | 'CLO
 
 export interface HistoryEntry {
   id?: string;
+  candleTime?: number;
   time: string;
   date: string;
   asset: string;
